@@ -32,8 +32,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .as_deref()
         .map(artexpot_shield::canary::load_canary_key_file)
         .transpose()?;
+    let root = fs::canonicalize(&args.root)?;
     let cfg = Arc::new(S3Config {
-        root: args.root,
+        root,
         creds,
         mtime_secs: DEFAULT_MTIME_SECS,
         log_path: Some(args.log),

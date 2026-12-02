@@ -1,48 +1,77 @@
 //! Read-only S3-compatible decoy endpoint (MinIO persona).
 
 use artexpot_proto::state::{
-    FileStamp, append_jsonl_value, file_stamp, format_utc_http_date, format_utc_iso_millis,
-    format_utc_rfc3339_now, now_unix_i64, read_contained_file,
+    append_jsonl_value, format_utc_http_date, format_utc_iso_millis, format_utc_rfc3339_now,
+    now_unix_i64,
 };
 use axum::{
     Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{ConnectInfo, State},
     http::{HeaderMap, HeaderValue, Method, Request, StatusCode},
     response::Response,
 };
+use futures_core::Stream;
 use md5::{Digest, Md5};
 use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, HashMap},
     fmt::Write as _,
-    fs,
+    fs::{self, OpenOptions},
+    io::{self, Read, Seek, SeekFrom},
     net::SocketAddr,
-    path::{Path, PathBuf},
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::{Component, Path, PathBuf},
+    pin::Pin,
     sync::{Arc, LazyLock, Mutex},
+    task::{Context, Poll},
     time::Duration,
 };
+use tokio::io::{AsyncRead, ReadBuf};
 
 pub const DEFAULT_MTIME_SECS: i64 = 1_795_659_000;
-const MAX_OBJECT_BYTES: u64 = 64 << 20;
+const INLINE_READ_LIMIT: u64 = 1 << 20;
+const STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const ETAG_CACHE_MAX_ENTRIES: usize = 4096;
+const DEFAULT_SHIELD_NOTIFY_PATH: &str = "/internal/shield/s3-canary-hit";
 const OWNER_XML: &str = "<Owner><ID>02d6176db174dc93cb1b899f7c6078f08654445fe8cf1b6ce98d8855f66bdbf4</ID><DisplayName>minio</DisplayName></Owner>";
 const HOST_ID: &str = "dd9025bab4ad464b049177c95eb6ebf374d3b3fd1af9251148b658df7ac2e3e8";
 const XML_HDR: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n";
 const S3_NS: &str = "http://s3.amazonaws.com/doc/2006-03-01/";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EntryStamp {
+    dev: u64,
+    ino: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    ctime_sec: i64,
+    ctime_nsec: i64,
+    len: u64,
+}
+
 #[derive(Clone)]
 struct BucketFile {
     rel: String,
+    path: PathBuf,
+    stamp: EntryStamp,
     size: u64,
     etag: String,
 }
-type BucketCacheEntry = (Vec<(PathBuf, FileStamp)>, Arc<Vec<BucketFile>>);
-type RootBucketsEntry = (FileStamp, Arc<Vec<String>>);
+#[derive(Clone)]
+struct BucketCacheEntry {
+    dir_stamps: Vec<(PathBuf, EntryStamp)>,
+    files: Arc<Vec<BucketFile>>,
+}
+type RootBucketsEntry = (EntryStamp, Arc<Vec<String>>);
 static BUCKET_CACHE: LazyLock<Mutex<HashMap<PathBuf, BucketCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static ROOT_BUCKETS_CACHE: LazyLock<Mutex<HashMap<PathBuf, RootBucketsEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+static ETAG_CACHE: LazyLock<Mutex<HashMap<PathBuf, (EntryStamp, String)>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,8 +112,35 @@ pub struct S3Reply {
     pub headers: Vec<(&'static str, String)>,
     pub cred_src: Option<String>,
 }
+fn stamp_from_meta(m: &fs::Metadata) -> EntryStamp {
+    EntryStamp {
+        dev: m.dev(),
+        ino: m.ino(),
+        mtime_sec: m.mtime(),
+        mtime_nsec: m.mtime_nsec(),
+        ctime_sec: m.ctime(),
+        ctime_nsec: m.ctime_nsec(),
+        len: m.len(),
+    }
+}
+
+fn dir_stamp(path: &Path) -> Option<EntryStamp> {
+    let m = fs::symlink_metadata(path).ok()?;
+    m.file_type().is_dir().then(|| stamp_from_meta(&m))
+}
+
+fn file_lstat_stamp(path: &Path) -> Option<EntryStamp> {
+    let m = fs::symlink_metadata(path).ok()?;
+    m.file_type().is_file().then(|| stamp_from_meta(&m))
+}
+
 fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
+}
+
+fn resolve_root(root: &Path) -> Option<PathBuf> {
+    let canon = fs::canonicalize(root).ok()?;
+    canon.is_dir().then_some(canon)
 }
 
 fn cache_insert<V>(map: &mut HashMap<PathBuf, V>, key: &Path, val: V) {
@@ -94,18 +150,101 @@ fn cache_insert<V>(map: &mut HashMap<PathBuf, V>, key: &Path, val: V) {
     map.insert(key.to_path_buf(), val);
 }
 
-fn discover_decoy_buckets(root: &Path) -> Arc<Vec<String>> {
-    let Some(st) = is_real_dir(root).then(|| file_stamp(root)).flatten() else {
+fn etag_cache_get(path: &Path, stamp: EntryStamp) -> Option<String> {
+    ETAG_CACHE.lock().ok().and_then(|c| {
+        c.get(path)
+            .filter(|(st, _)| *st == stamp)
+            .map(|(_, e)| e.clone())
+    })
+}
+
+fn etag_cache_put(path: &Path, stamp: EntryStamp, etag: String) {
+    if let Ok(mut c) = ETAG_CACHE.lock() {
+        if c.len() >= ETAG_CACHE_MAX_ENTRIES && !c.contains_key(path) {
+            c.clear();
+        }
+        c.insert(path.to_path_buf(), (stamp, etag));
+    }
+}
+
+fn open_contained_file(canon_root: &Path, rel: &str) -> Option<(fs::File, fs::Metadata, PathBuf)> {
+    if rel.is_empty() || rel.contains('\0') {
+        return None;
+    }
+    let mut cur = canon_root.to_path_buf();
+    let mut depth = 0usize;
+    for comp in Path::new(rel).components() {
+        let Component::Normal(seg) = comp else {
+            return None;
+        };
+        cur.push(seg);
+        if fs::symlink_metadata(&cur).ok()?.file_type().is_symlink() {
+            return None;
+        }
+        depth += 1;
+    }
+    if depth == 0 {
+        return None;
+    }
+    let canon_file = fs::canonicalize(&cur).ok()?;
+    if !canon_file.starts_with(canon_root) {
+        return None;
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&cur)
+        .ok()?;
+    let meta = file.metadata().ok()?;
+    meta.file_type()
+        .is_file()
+        .then_some((file, meta, canon_file))
+}
+
+fn stream_md5_and_size(mut reader: impl Read) -> io::Result<(String, u64)> {
+    let mut hasher = Md5::new();
+    let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
+    let mut total = 0u64;
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((hex::encode(hasher.finalize()), total))
+}
+
+fn hash_opened_file(
+    canon_path: &Path,
+    file: &mut fs::File,
+    meta_before: &fs::Metadata,
+) -> Option<(EntryStamp, u64, String, bool)> {
+    let stamp_before = stamp_from_meta(meta_before);
+    if let Some(etag) = etag_cache_get(canon_path, stamp_before) {
+        return Some((stamp_before, stamp_before.len, etag, false));
+    }
+    let (etag, bytes_read) = stream_md5_and_size(&mut *file).ok()?;
+    let stamp_after = file.metadata().ok().map(|m| stamp_from_meta(&m))?;
+    if stamp_after == stamp_before && bytes_read == stamp_after.len {
+        etag_cache_put(canon_path, stamp_after, etag.clone());
+    }
+    Some((stamp_after, bytes_read, etag, true))
+}
+
+fn discover_decoy_buckets(canon_root: &Path) -> Arc<Vec<String>> {
+    let Some(st) = dir_stamp(canon_root) else {
         return Arc::new(Vec::new());
     };
     if let Ok(c) = ROOT_BUCKETS_CACHE.lock()
-        && let Some((cst, bs)) = c.get(root)
+        && let Some((cst, bs)) = c.get(canon_root)
         && *cst == st
     {
         return Arc::clone(bs);
     }
     let mut buckets = Vec::new();
-    if let Ok(entries) = fs::read_dir(root) {
+    if let Ok(entries) = fs::read_dir(canon_root) {
         for entry in entries.flatten() {
             let Ok(ft) = entry.file_type() else { continue };
             if !ft.is_symlink()
@@ -120,20 +259,43 @@ fn discover_decoy_buckets(root: &Path) -> Arc<Vec<String>> {
     buckets.sort();
     let out = Arc::new(buckets);
     if let Ok(mut c) = ROOT_BUCKETS_CACHE.lock() {
-        cache_insert(&mut c, root, (st, Arc::clone(&out)));
+        cache_insert(&mut c, canon_root, (st, Arc::clone(&out)));
     }
     out
 }
 
+fn bucket_file_entry(canon_base: &Path, rel: String, canon_path: PathBuf) -> Option<BucketFile> {
+    let lstat = file_lstat_stamp(&canon_path)?;
+    if let Some(etag) = etag_cache_get(&canon_path, lstat) {
+        return Some(BucketFile {
+            rel,
+            path: canon_path,
+            stamp: lstat,
+            size: lstat.len,
+            etag,
+        });
+    }
+    let (mut file, meta, opened_canon) = open_contained_file(canon_base, &rel)?;
+    let (stamp, size, etag, _) = hash_opened_file(&opened_canon, &mut file, &meta)?;
+    Some(BucketFile {
+        rel,
+        path: opened_canon,
+        stamp,
+        size,
+        etag,
+    })
+}
+
 fn walk_bucket_files(base: &Path) -> BucketCacheEntry {
-    let (Ok(canon_base), Some(base_stamp)) = (fs::canonicalize(base), file_stamp(base)) else {
-        return (Vec::new(), Arc::new(Vec::new()));
+    let (Ok(canon_base), Some(base_stamp)) = (fs::canonicalize(base), dir_stamp(base)) else {
+        return BucketCacheEntry {
+            dir_stamps: Vec::new(),
+            files: Arc::new(Vec::new()),
+        };
     };
-    let (mut stamps, mut out, mut stack) = (
-        vec![(base.to_path_buf(), base_stamp)],
-        Vec::new(),
-        vec![base.to_path_buf()],
-    );
+    let mut dir_stamps = vec![(canon_base.clone(), base_stamp)];
+    let mut out = Vec::new();
+    let mut stack = vec![canon_base.clone()];
     while let Some(dir) = stack.pop() {
         let Ok(rd) = fs::read_dir(&dir) else { continue };
         for entry in rd.flatten() {
@@ -142,47 +304,94 @@ fn walk_bucket_files(base: &Path) -> BucketCacheEntry {
                 continue;
             }
             let p = entry.path();
-            if !fs::canonicalize(&p).is_ok_and(|cp| cp.starts_with(&canon_base)) {
+            let Ok(cp) = fs::canonicalize(&p) else {
+                continue;
+            };
+            if !cp.starts_with(&canon_base) {
                 continue;
             }
             if ft.is_dir() {
-                if let Some(st) = file_stamp(&p) {
-                    stamps.push((p.clone(), st));
+                if let Some(st) = dir_stamp(&cp) {
+                    dir_stamps.push((cp.clone(), st));
                 }
-                stack.push(p);
+                stack.push(cp);
             } else if ft.is_file()
-                && let Ok(rel) = p.strip_prefix(base)
+                && let Ok(rel) = cp.strip_prefix(&canon_base)
             {
                 let rel_str = rel.to_string_lossy().into_owned();
-                if let Some(data) = read_contained_file(base, &rel_str, Some(MAX_OBJECT_BYTES)) {
-                    out.push(BucketFile {
-                        rel: rel_str,
-                        size: data.len() as u64,
-                        etag: hex::encode(Md5::digest(&data)),
-                    });
+                if let Some(bf) = bucket_file_entry(&canon_base, rel_str, cp) {
+                    out.push(bf);
                 }
             }
         }
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    (stamps, Arc::new(out))
+    BucketCacheEntry {
+        dir_stamps,
+        files: Arc::new(out),
+    }
+}
+
+fn refresh_cached_files(canon_base: &Path, cached: &[BucketFile]) -> Option<Vec<BucketFile>> {
+    let mut refreshed = Vec::with_capacity(cached.len());
+    for f in cached {
+        if file_lstat_stamp(&f.path) == Some(f.stamp) {
+            refreshed.push(f.clone());
+            continue;
+        }
+        refreshed.push(bucket_file_entry(
+            canon_base,
+            f.rel.clone(),
+            f.path.clone(),
+        )?);
+    }
+    Some(refreshed)
 }
 
 fn list_bucket_files(bucket_dir: &Path) -> Arc<Vec<BucketFile>> {
-    if let Ok(c) = BUCKET_CACHE.lock()
-        && let Some((stamps, listing)) = c.get(bucket_dir)
-        && !stamps.is_empty()
-        && stamps.iter().all(|(p, st)| file_stamp(p) == Some(*st))
+    let cached = BUCKET_CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.get(bucket_dir).cloned());
+    if let Some(entry) = cached
+        && !entry.dir_stamps.is_empty()
+        && entry
+            .dir_stamps
+            .iter()
+            .all(|(p, st)| dir_stamp(p) == Some(*st))
     {
-        return Arc::clone(listing);
+        if entry
+            .files
+            .iter()
+            .all(|f| file_lstat_stamp(&f.path) == Some(f.stamp))
+        {
+            return entry.files;
+        }
+        if let Ok(canon_base) = fs::canonicalize(bucket_dir)
+            && let Some(updated) = refresh_cached_files(&canon_base, &entry.files)
+        {
+            let files = Arc::new(updated);
+            if let Ok(mut c) = BUCKET_CACHE.lock() {
+                cache_insert(
+                    &mut c,
+                    bucket_dir,
+                    BucketCacheEntry {
+                        dir_stamps: entry.dir_stamps,
+                        files: Arc::clone(&files),
+                    },
+                );
+            }
+            return files;
+        }
     }
-    let (stamps, listing) = walk_bucket_files(bucket_dir);
-    if !stamps.is_empty()
+    let entry = walk_bucket_files(bucket_dir);
+    let files = Arc::clone(&entry.files);
+    if !entry.dir_stamps.is_empty()
         && let Ok(mut c) = BUCKET_CACHE.lock()
     {
-        cache_insert(&mut c, bucket_dir, (stamps, Arc::clone(&listing)));
+        cache_insert(&mut c, bucket_dir, entry);
     }
-    listing
+    files
 }
 
 fn host_no_port(h: &HeaderMap) -> String {
@@ -410,6 +619,107 @@ fn list_objects_reply(
         src,
     )
 }
+enum S3Body {
+    Bytes(Vec<u8>),
+    File { file: fs::File, len: u64 },
+}
+
+struct PreparedReply {
+    status: StatusCode,
+    body: S3Body,
+    content_type: &'static str,
+    headers: Vec<(&'static str, String)>,
+    cred_src: Option<String>,
+}
+
+impl PreparedReply {
+    fn from_reply(mut reply: S3Reply, method: &Method) -> Self {
+        reply
+            .headers
+            .push(("Content-Length", reply.body.len().to_string()));
+        if method == Method::HEAD {
+            reply.body.clear();
+        }
+        Self {
+            status: reply.status,
+            body: S3Body::Bytes(reply.body),
+            content_type: reply.content_type,
+            headers: reply.headers,
+            cred_src: reply.cred_src,
+        }
+    }
+
+    fn into_s3_reply(self) -> S3Reply {
+        let body = match self.body {
+            S3Body::Bytes(b) => b,
+            S3Body::File { file, len } => {
+                let mut buf = Vec::with_capacity(len.min(INLINE_READ_LIMIT) as usize);
+                let _ = file.take(len).read_to_end(&mut buf);
+                buf
+            }
+        };
+        S3Reply {
+            status: self.status,
+            body,
+            content_type: self.content_type,
+            headers: self.headers,
+            cred_src: self.cred_src,
+        }
+    }
+}
+
+struct FileChunkStream {
+    file: tokio::fs::File,
+    remaining: u64,
+    buf: Vec<u8>,
+}
+
+impl FileChunkStream {
+    fn new(file: tokio::fs::File, len: u64) -> Self {
+        Self {
+            file,
+            remaining: len,
+            buf: vec![0u8; STREAM_CHUNK_BYTES],
+        }
+    }
+}
+
+impl Stream for FileChunkStream {
+    type Item = io::Result<Bytes>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.remaining == 0 {
+            return Poll::Ready(None);
+        }
+        let to_read = self.remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
+        let Self {
+            file,
+            remaining,
+            buf,
+        } = &mut *self;
+        let mut read_buf = ReadBuf::new(&mut buf[..to_read]);
+        match Pin::new(file).poll_read(cx, &mut read_buf) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(e)) => {
+                *remaining = 0;
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(Ok(())) => {
+                let filled = read_buf.filled();
+                if filled.is_empty() {
+                    *remaining = 0;
+                    return Poll::Ready(Some(Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "object truncated during stream",
+                    ))));
+                }
+                *remaining -= filled.len() as u64;
+                Poll::Ready(Some(Ok(Bytes::copy_from_slice(filled))))
+            }
+        }
+    }
+}
+
 pub fn handle_s3(
     cfg: &S3Config,
     method: &Method,
@@ -417,23 +727,84 @@ pub fn handle_s3(
     raw_query: &str,
     headers: &HeaderMap,
 ) -> S3Reply {
-    let mut reply = handle_s3_inner(cfg, method, raw_path, raw_query, headers);
-    reply
-        .headers
-        .push(("Content-Length", reply.body.len().to_string()));
-    if method == Method::HEAD {
-        reply.body.clear();
-    }
-    reply
+    prepare_s3_reply(cfg, method, raw_path, raw_query, headers).into_s3_reply()
 }
 
-fn handle_s3_inner(
+fn object_reply(
+    cfg: &S3Config,
+    method: &Method,
+    canon_root: &Path,
+    rel: &str,
+    src: Option<String>,
+) -> PreparedReply {
+    let no_such_key = |src| {
+        PreparedReply::from_reply(
+            s3_error(
+                "NoSuchKey",
+                StatusCode::NOT_FOUND,
+                "The specified key does not exist.",
+                &format!("/{rel}"),
+                src,
+            ),
+            method,
+        )
+    };
+    let Some((mut file, meta, canon_file)) = open_contained_file(canon_root, rel) else {
+        return no_such_key(src);
+    };
+    let (size, etag, body) = if method == Method::HEAD {
+        let Some((_, size, etag, _)) = hash_opened_file(&canon_file, &mut file, &meta) else {
+            return no_such_key(src);
+        };
+        (size, etag, S3Body::Bytes(Vec::new()))
+    } else if meta.len() <= INLINE_READ_LIMIT {
+        let stamp_before = stamp_from_meta(&meta);
+        let mut data = Vec::with_capacity(meta.len() as usize);
+        if file.read_to_end(&mut data).is_err() {
+            return no_such_key(src);
+        }
+        let etag = hex::encode(Md5::digest(&data));
+        if let Ok(m_after) = file.metadata() {
+            let stamp_after = stamp_from_meta(&m_after);
+            if stamp_after == stamp_before && data.len() as u64 == stamp_after.len {
+                etag_cache_put(&canon_file, stamp_after, etag.clone());
+            }
+        }
+        let size = data.len() as u64;
+        (size, etag, S3Body::Bytes(data))
+    } else {
+        let Some((_, size, etag, was_read)) = hash_opened_file(&canon_file, &mut file, &meta)
+        else {
+            return no_such_key(src);
+        };
+        if was_read && file.seek(SeekFrom::Start(0)).is_err() {
+            return no_such_key(src);
+        }
+        (size, etag, S3Body::File { file, len: size })
+    };
+    let mut hdrs = base_headers();
+    hdrs.extend([
+        ("ETag", format!("\"{etag}\"")),
+        ("Last-Modified", format_utc_http_date(cfg.mtime_secs)),
+        ("Accept-Ranges", "bytes".into()),
+        ("Content-Length", size.to_string()),
+    ]);
+    PreparedReply {
+        status: StatusCode::OK,
+        body,
+        content_type: "application/octet-stream",
+        headers: hdrs,
+        cred_src: src,
+    }
+}
+
+fn prepare_s3_reply(
     cfg: &S3Config,
     method: &Method,
     raw_path: &str,
     raw_query: &str,
     headers: &HeaderMap,
-) -> S3Reply {
+) -> PreparedReply {
     let query = parse_query(raw_query);
     let host = host_no_port(headers);
     let decoded_path = percent_decode_str(raw_path).decode_utf8_lossy();
@@ -445,12 +816,15 @@ fn handle_s3_inner(
         (percent_decode_str(rb).decode_utf8_lossy().into_owned(), rk)
     };
     let Some(ak) = extract_access_key(headers, &query) else {
-        return s3_error(
-            "AccessDenied",
-            StatusCode::FORBIDDEN,
-            "Access Denied.",
-            &decoded_path,
-            None,
+        return PreparedReply::from_reply(
+            s3_error(
+                "AccessDenied",
+                StatusCode::FORBIDDEN,
+                "Access Denied.",
+                &decoded_path,
+                None,
+            ),
+            method,
         );
     };
     let (static_buckets, src) = if let Some(c) = cfg.creds.get(&ak) {
@@ -460,93 +834,107 @@ fn handle_s3_inner(
     {
         (None, Some(shield_src))
     } else {
-        return s3_error(
-            "InvalidAccessKeyId",
-            StatusCode::FORBIDDEN,
-            "The Access Key Id you provided does not exist in our records.",
-            &decoded_path,
-            None,
+        return PreparedReply::from_reply(
+            s3_error(
+                "InvalidAccessKeyId",
+                StatusCode::FORBIDDEN,
+                "The Access Key Id you provided does not exist in our records.",
+                &decoded_path,
+                None,
+            ),
+            method,
         );
     };
     if method != Method::GET && method != Method::HEAD {
-        return s3_error(
-            "AccessDenied",
-            StatusCode::FORBIDDEN,
-            "Access Denied.",
-            &decoded_path,
-            src,
+        return PreparedReply::from_reply(
+            s3_error(
+                "AccessDenied",
+                StatusCode::FORBIDDEN,
+                "Access Denied.",
+                &decoded_path,
+                src,
+            ),
+            method,
         );
     }
+    let canon_root = resolve_root(&cfg.root);
     if bucket.is_empty() && raw_key.is_empty() {
-        return match static_buckets {
+        let reply = match static_buckets {
             Some(bs) => list_buckets_reply(bs, src),
-            None => list_buckets_reply(&discover_decoy_buckets(&cfg.root), src),
+            None => match canon_root.as_deref() {
+                Some(r) => list_buckets_reply(&discover_decoy_buckets(r), src),
+                None => list_buckets_reply(&[], src),
+            },
         };
+        return PreparedReply::from_reply(reply, method);
     }
-    let bucket_dir = cfg.root.join(&bucket);
+    let Some(canon_root) = canon_root else {
+        return PreparedReply::from_reply(
+            s3_error(
+                "NoSuchBucket",
+                StatusCode::NOT_FOUND,
+                "The specified bucket does not exist",
+                &bucket,
+                src,
+            ),
+            method,
+        );
+    };
+    let bucket_dir = canon_root.join(&bucket);
     if bucket.is_empty()
         || bucket.contains(['/', '\\', '\0'])
         || bucket == "."
         || bucket == ".."
         || !is_real_dir(&bucket_dir)
     {
-        return s3_error(
-            "NoSuchBucket",
-            StatusCode::NOT_FOUND,
-            "The specified bucket does not exist",
-            &bucket,
-            src,
+        return PreparedReply::from_reply(
+            s3_error(
+                "NoSuchBucket",
+                StatusCode::NOT_FOUND,
+                "The specified bucket does not exist",
+                &bucket,
+                src,
+            ),
+            method,
         );
     }
     if !static_buckets.map_or(!bucket.starts_with('.'), |bs| {
         bs.iter().any(|b| b == &bucket)
     }) {
-        return s3_error(
-            "AccessDenied",
-            StatusCode::FORBIDDEN,
-            "Access Denied.",
-            &format!("/{bucket}"),
-            src,
+        return PreparedReply::from_reply(
+            s3_error(
+                "AccessDenied",
+                StatusCode::FORBIDDEN,
+                "Access Denied.",
+                &format!("/{bucket}"),
+                src,
+            ),
+            method,
         );
     }
     if raw_key.is_empty() {
-        return list_objects_reply(cfg, &bucket, &bucket_dir, &query, src);
+        return PreparedReply::from_reply(
+            list_objects_reply(cfg, &bucket, &bucket_dir, &query, src),
+            method,
+        );
     }
     let Some(key) = decode_safe_key(raw_key) else {
-        return s3_error(
-            "NoSuchKey",
-            StatusCode::NOT_FOUND,
-            "The specified key does not exist.",
-            &format!(
-                "/{bucket}/{}",
-                percent_decode_str(raw_key).decode_utf8_lossy()
+        return PreparedReply::from_reply(
+            s3_error(
+                "NoSuchKey",
+                StatusCode::NOT_FOUND,
+                "The specified key does not exist.",
+                &format!(
+                    "/{bucket}/{}",
+                    percent_decode_str(raw_key).decode_utf8_lossy()
+                ),
+                src,
             ),
-            src,
+            method,
         );
     };
     let rel = format!("{bucket}/{key}");
-    let Some(data) = read_contained_file(&cfg.root, &rel, Some(MAX_OBJECT_BYTES)) else {
-        return s3_error(
-            "NoSuchKey",
-            StatusCode::NOT_FOUND,
-            "The specified key does not exist.",
-            &format!("/{rel}"),
-            src,
-        );
-    };
-    let mut hdrs = base_headers();
-    hdrs.extend([
-        ("ETag", format!("\"{}\"", hex::encode(Md5::digest(&data)))),
-        ("Last-Modified", format_utc_http_date(cfg.mtime_secs)),
-        ("Accept-Ranges", "bytes".into()),
-    ]);
-    S3Reply {
-        status: StatusCode::OK,
-        body: data,
-        content_type: "application/octet-stream",
-        headers: hdrs,
-        cred_src: src,
-    }
+    object_reply(cfg, method, &canon_root, &rel, src)
 }
 
 pub fn router(cfg: Arc<S3Config>) -> Router {
@@ -574,13 +962,27 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
         .map(|pq| pq.as_str())
         .unwrap_or(uri.path())
         .to_string();
-    let reply = handle_s3(
-        &cfg,
-        &method,
-        uri.path(),
-        uri.query().unwrap_or(""),
-        &headers,
-    );
+    let cfg_blocking = Arc::clone(&cfg);
+    let method_blocking = method.clone();
+    let path_blocking = uri.path().to_string();
+    let query_blocking = uri.query().unwrap_or("").to_string();
+    let headers_blocking = headers.clone();
+    let Ok(reply) = tokio::task::spawn_blocking(move || {
+        prepare_s3_reply(
+            &cfg_blocking,
+            &method_blocking,
+            &path_blocking,
+            &query_blocking,
+            &headers_blocking,
+        )
+    })
+    .await
+    else {
+        return Response::builder()
+            .status(StatusCode::INTERNAL_SERVER_ERROR)
+            .body(Body::empty())
+            .unwrap_or_else(|_| Response::new(Body::empty()));
+    };
     if let Some(cred_src) = &reply.cred_src
         && cred_src.starts_with("shield_hmac:")
         && let (Some(url), Some(canary_key)) = (&cfg.shield_notify_url, cfg.shield_canary_key)
@@ -607,9 +1009,51 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
             builder = builder.header(k, hv);
         }
     }
+    let body = match reply.body {
+        S3Body::Bytes(b) => Body::from(b),
+        S3Body::File { file, len } => {
+            Body::from_stream(FileChunkStream::new(tokio::fs::File::from_std(file), len))
+        }
+    };
     builder
-        .body(Body::from(reply.body))
+        .body(body)
         .unwrap_or_else(|_| Response::new(Body::empty()))
+}
+
+fn normalize_shield_notify_url(url: &str) -> Cow<'_, str> {
+    if url
+        .bytes()
+        .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return Cow::Borrowed(url);
+    }
+    let Some(scheme_len) = url
+        .starts_with("http://")
+        .then_some("http://".len())
+        .or_else(|| url.starts_with("https://").then_some("https://".len()))
+    else {
+        return Cow::Borrowed(url);
+    };
+    let (before_frag, _) = url.split_once('#').unwrap_or((url, ""));
+    let rest = &before_frag[scheme_len..];
+    let auth_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let authority = &rest[..auth_end];
+    if authority.is_empty() {
+        return Cow::Borrowed(url);
+    }
+    let after_auth = &rest[auth_end..];
+    let (path, query) = match after_auth.find('?') {
+        Some(q) => (&after_auth[..q], &after_auth[q..]),
+        None => (after_auth, ""),
+    };
+    if path.is_empty() || path == "/" {
+        Cow::Owned(format!(
+            "{}{authority}{DEFAULT_SHIELD_NOTIFY_PATH}{query}",
+            &before_frag[..scheme_len]
+        ))
+    } else {
+        Cow::Borrowed(before_frag)
+    }
 }
 
 pub async fn notify_shield_canary_hit(
@@ -632,7 +1076,9 @@ pub async fn notify_shield_canary_hit(
             artexpot_shield::canary::sign_s3_bridge_request(canary_key, ts, &body),
         ),
     ];
-    let _ = artexpot_shield::sink::post_json(url, &headers, body, Duration::from_millis(250)).await;
+    let target = normalize_shield_notify_url(url);
+    let _ =
+        artexpot_shield::sink::post_json(&target, &headers, body, Duration::from_millis(250)).await;
     Ok(())
 }
 #[cfg(test)]

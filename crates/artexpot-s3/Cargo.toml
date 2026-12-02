@@ -9,8 +9,10 @@ artexpot-proto = { path = "../artexpot-proto" }
 artexpot-shield = { path = "../artexpot-shield" }
 axum.workspace = true
 clap.workspace = true
+futures-core = "0.3"
 hex.workspace = true
 http.workspace = true
+libc.workspace = true
 md-5.workspace = true
 percent-encoding.workspace = true
 rand.workspace = true
