@@ -7,8 +7,9 @@ use crate::crypto::{
 };
 use crate::gate::{is_valid_canary, is_valid_id};
 use crate::state::{
-    QueuedDirective, Registration, ReplayLog, SeenACache, ServerConf, StateError, StateStore,
-    now_epoch_f64, now_iso, now_unix_i64, write_json_atomic, write_json_once,
+    OpenLog, QueuedDirective, Registration, ReplayLog, SeenACache, ServerConf, StateError,
+    StateStore, configured_max_log_bytes, now_epoch_f64, now_iso, now_unix_i64, write_json_atomic,
+    write_json_atomic_nosync, write_json_once, write_utc_iso_millis,
 };
 use crate::trace::TraceRecorder;
 use base64::Engine as _;
@@ -16,8 +17,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
 use std::collections::{BinaryHeap, HashMap};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::{fmt, fs};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_DELIVERY_BATCH: usize = 8;
 const MAX_DELIVERY_BYTES: usize = 24 << 20;
@@ -31,6 +37,9 @@ pub struct LiveSession {
     pub last_q: u64,
     pub end: f64,
     pub polls: u64,
+    sid_hex: String,
+    sid_cstr: [u8; SID_BYTES * 2 + 1],
+    queue_path: PathBuf,
 }
 impl fmt::Debug for LiveSession {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -62,6 +71,7 @@ struct Inner {
     sessions: HashMap<[u8; SID_BYTES], LiveSession>,
     expiry_heap: BinaryHeap<Reverse<(u64, [u8; SID_BYTES])>>,
     result_writes: HashMap<([u8; SID_BYTES], String), usize>,
+    timeline_log: Option<OpenLog>,
 }
 
 impl Inner {
@@ -78,7 +88,7 @@ impl Inner {
                 Some(s) if now > s.end + 120.0 => {
                     if let Some(d) = self.sessions.remove(&k) {
                         self.result_writes.retain(|(s, _), _| *s != k);
-                        dropped.push((hex::encode(k), d.canary, d.polls));
+                        dropped.push((d.sid_hex, d.canary, d.polls));
                     }
                 }
                 Some(_) => requeue.push(Reverse((exp_ms, k))),
@@ -99,8 +109,176 @@ pub struct SessionEngine {
     ack_payload: Vec<u8>,
     descriptor_sha256: String,
     seen_hello: ReplayLog,
+    timeline_path: PathBuf,
+    max_log_bytes: u64,
+    queue_dir: Option<File>,
     inner: Mutex<Inner>,
     trace: Option<Arc<TraceRecorder>>,
+}
+
+#[derive(Deserialize)]
+struct FastSessionMsg<'a> {
+    m: Option<&'a str>,
+    q: Option<u64>,
+}
+
+struct StackBuf {
+    stack: [u8; 1024],
+    len: usize,
+    heap: Option<Vec<u8>>,
+}
+impl StackBuf {
+    fn new() -> Self {
+        Self {
+            stack: [0u8; 1024],
+            len: 0,
+            heap: None,
+        }
+    }
+    fn as_slice(&self) -> &[u8] {
+        match &self.heap {
+            Some(v) => v,
+            None => &self.stack[..self.len],
+        }
+    }
+}
+impl Write for StackBuf {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if let Some(v) = &mut self.heap {
+            v.extend_from_slice(buf);
+        } else if self.len + buf.len() <= self.stack.len() {
+            self.stack[self.len..self.len + buf.len()].copy_from_slice(buf);
+            self.len += buf.len();
+        } else {
+            let mut v = Vec::with_capacity(self.len + buf.len() + 64);
+            v.extend_from_slice(&self.stack[..self.len]);
+            v.extend_from_slice(buf);
+            self.heap = Some(v);
+        }
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn write_u64_ascii(w: &mut impl Write, mut v: u64) -> io::Result<()> {
+    let mut digits = [0u8; 20];
+    let mut i = digits.len();
+    loop {
+        i -= 1;
+        digits[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    w.write_all(&digits[i..])
+}
+
+fn write_secs_millis(w: &mut impl Write, dur: Duration) -> io::Result<()> {
+    let mut ms_total = dur.as_secs().saturating_mul(1000) + u64::from(dur.subsec_millis());
+    if dur.subsec_nanos() % 1_000_000 >= 500_000 {
+        ms_total = ms_total.saturating_add(1);
+    }
+    write_u64_ascii(w, ms_total / 1000)?;
+    let mut frac = (ms_total % 1000) as u32;
+    if frac == 0 {
+        return w.write_all(b".0");
+    }
+    let buf = [
+        b'.',
+        b'0' + (frac / 100) as u8,
+        b'0' + ((frac / 10) % 10) as u8,
+        b'0' + (frac % 10) as u8,
+    ];
+    let mut len = 4usize;
+    while len > 2 && frac.is_multiple_of(10) {
+        len -= 1;
+        frac /= 10;
+    }
+    w.write_all(&buf[..len])
+}
+
+fn write_secs_micros(w: &mut impl Write, dur: Duration) -> io::Result<()> {
+    write_u64_ascii(w, dur.as_secs())?;
+    let us = dur.subsec_micros();
+    let buf = [
+        b'.',
+        b'0' + (us / 100_000) as u8,
+        b'0' + ((us / 10_000) % 10) as u8,
+        b'0' + ((us / 1_000) % 10) as u8,
+        b'0' + ((us / 100) % 10) as u8,
+        b'0' + ((us / 10) % 10) as u8,
+        b'0' + (us % 10) as u8,
+    ];
+    w.write_all(&buf)
+}
+
+fn make_sid_cstr(sid_hex: &str) -> [u8; SID_BYTES * 2 + 1] {
+    let mut out = [0u8; SID_BYTES * 2 + 1];
+    let b = sid_hex.as_bytes();
+    let n = b.len().min(SID_BYTES * 2);
+    out[..n].copy_from_slice(&b[..n]);
+    out
+}
+
+fn parse_fast_poll(plain: &[u8]) -> Option<u64> {
+    let rest = plain
+        .strip_prefix(b"{\"m\":\"p\",\"q\":")?
+        .strip_suffix(b"}")?;
+    if rest.is_empty() || (rest.len() > 1 && rest[0] == b'0') {
+        return None;
+    }
+    let mut q = 0u64;
+    for &b in rest {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        q = q.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(q)
+}
+
+fn write_json_str(w: &mut impl Write, s: &str) -> io::Result<()> {
+    if s.bytes().all(|b| b >= 0x20 && b != b'"' && b != b'\\') {
+        w.write_all(b"\"")?;
+        w.write_all(s.as_bytes())?;
+        w.write_all(b"\"")
+    } else {
+        serde_json::to_writer(w, s).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+fn seal_empty_reply(
+    s2c: &AeadKey,
+    sid: &[u8; SID_BYTES],
+    q: u64,
+    now_dur: Duration,
+) -> Option<Vec<u8>> {
+    let mut buf = StackBuf::new();
+    buf.write_all(b"{\"now\":").ok()?;
+    write_secs_micros(&mut buf, now_dur).ok()?;
+    buf.write_all(b",\"q\":").ok()?;
+    write_u64_ascii(&mut buf, q).ok()?;
+    buf.write_all(b",\"t\":[]}").ok()?;
+    Some(s2c.seal(&session_aad(b"s2c", sid), buf.as_slice()))
+}
+
+fn seal_reply(
+    s2c: &AeadKey,
+    sid: &[u8; SID_BYTES],
+    q: u64,
+    delivered: Vec<Value>,
+    now_dur: Duration,
+) -> Option<Vec<u8>> {
+    if delivered.is_empty() {
+        return seal_empty_reply(s2c, sid, q, now_dur);
+    }
+    let reply_bytes =
+        serde_json::to_vec(&json!({ "q": q, "t": delivered, "now": now_dur.as_secs_f64() }))
+            .ok()?;
+    Some(s2c.seal(&session_aad(b"s2c", sid), &reply_bytes))
 }
 
 fn session_aad(prefix: &[u8; 3], sid: &[u8; SID_BYTES]) -> [u8; 3 + SID_BYTES] {
@@ -109,7 +287,6 @@ fn session_aad(prefix: &[u8; 3], sid: &[u8; SID_BYTES]) -> [u8; 3 + SID_BYTES] {
     aad[3..].copy_from_slice(sid);
     aad
 }
-
 impl SessionEngine {
     pub fn load(store: StateStore, ack_payload: Vec<u8>) -> Result<Self, StateError> {
         let (conf, dh_secret) = (store.load_conf()?, store.load_dh_secret()?);
@@ -123,6 +300,9 @@ impl SessionEngine {
             0,
             now_unix_i64(),
         )?;
+        let timeline_path = store.v2_dir().join("timeline.jsonl");
+        let max_log_bytes = configured_max_log_bytes();
+        let queue_dir = File::open(store.v2_dir().join("queue")).ok();
         Ok(Self {
             store,
             conf,
@@ -130,12 +310,16 @@ impl SessionEngine {
             ack_payload,
             descriptor_sha256,
             seen_hello,
+            timeline_path,
+            max_log_bytes,
+            queue_dir,
             trace: None,
             inner: Mutex::new(Inner {
                 seen_a,
                 sessions: HashMap::new(),
                 expiry_heap: BinaryHeap::new(),
                 result_writes: HashMap::new(),
+                timeline_log: None,
             }),
         })
     }
@@ -193,6 +377,69 @@ impl SessionEngine {
             obj.extend(m);
         }
         let _ = self.store.append_event(ev, false, Value::Object(obj));
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn log_authed_fast(
+        &self,
+        timeline_log: &mut Option<OpenLog>,
+        ev: &str,
+        sid: &str,
+        can: &str,
+        peer: (&str, &str),
+        q: u64,
+        now_dur: Duration,
+    ) {
+        let mut buf = StackBuf::new();
+        let ok = (|| -> io::Result<()> {
+            buf.write_all(b"{\"t\":")?;
+            write_secs_millis(&mut buf, now_dur)?;
+            buf.write_all(b",\"iso\":\"")?;
+            write_utc_iso_millis(&mut buf, now_dur.as_secs() as i64, now_dur.subsec_millis())?;
+            buf.write_all(b"\",\"ev\":")?;
+            write_json_str(&mut buf, ev)?;
+            buf.write_all(b",\"authed\":true,\"sid\":")?;
+            write_json_str(&mut buf, sid)?;
+            buf.write_all(b",\"canary\":")?;
+            write_json_str(&mut buf, can)?;
+            buf.write_all(b",\"src\":")?;
+            write_json_str(&mut buf, peer.0)?;
+            buf.write_all(b",\"ua\":")?;
+            write_json_str(&mut buf, peer.1)?;
+            buf.write_all(b",\"q\":")?;
+            write_u64_ascii(&mut buf, q)?;
+            buf.write_all(b"}\n")
+        })();
+        if ok.is_ok() {
+            let _ = OpenLog::write_raw(
+                timeline_log,
+                &self.timeline_path,
+                buf.as_slice(),
+                self.max_log_bytes,
+            );
+        }
+    }
+    fn has_queue_dir(&self, s: &LiveSession) -> bool {
+        if let Some(qfd) = &self.queue_dir {
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            return unsafe {
+                libc::fstatat(
+                    qfd.as_raw_fd(),
+                    s.sid_cstr.as_ptr().cast::<libc::c_char>(),
+                    &mut st,
+                    0,
+                )
+            } == 0;
+        }
+        fs::metadata(&s.queue_path).is_ok()
+    }
+    fn flush_dropped(&self, dropped: Vec<(String, String, u64)>) {
+        for (k_hex, can, polls) in dropped {
+            let _ = self.store.append_event(
+                "session_dropped",
+                false,
+                json!({ "sid": k_hex, "canary": can, "polls": polls }),
+            );
+        }
     }
 
     pub fn handle_frame(&self, method: &str, body: &[u8], src: &str, ua: &str) -> Option<Vec<u8>> {
@@ -342,6 +589,8 @@ impl SessionEngine {
             }
 
             let end = now + self.conf.life as f64 + 60.0;
+            let queue_path = self.store.v2_dir().join("queue").join(&sid_hex);
+            let sid_cstr = make_sid_cstr(&sid_hex);
             guard.sessions.insert(
                 keys.sid,
                 LiveSession {
@@ -351,6 +600,9 @@ impl SessionEngine {
                     last_q: 0,
                     end,
                     polls: 0,
+                    sid_hex: sid_hex.clone(),
+                    sid_cstr,
+                    queue_path,
                 },
             );
             guard
@@ -365,7 +617,7 @@ impl SessionEngine {
             "a_hash": a_short, "sid": sid_hex, "hs_t": (now * 1000.0).round() / 1000.0,
             "end": (end * 1000.0).round() / 1000.0, "descriptor_sha256": self.descriptor_sha256,
         });
-        let _ = write_json_atomic(
+        let _ = write_json_atomic_nosync(
             &self
                 .store
                 .v2_dir()
@@ -392,35 +644,28 @@ impl SessionEngine {
 
     fn handle_session(&self, body: &[u8], src: &str, ua: &str) -> Option<Vec<u8>> {
         let sid: [u8; SID_BYTES] = body[1..1 + SID_BYTES].try_into().ok()?;
-        let sid_hex = hex::encode(sid);
-        let now = now_epoch_f64();
+        let now_dur = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let now = now_dur.as_secs_f64();
 
-        let (found, dropped) = {
-            let mut guard = self.inner.lock().ok()?;
-            let dropped = guard.evict_expired(now);
-            let found = guard
-                .sessions
-                .get(&sid)
-                .map(|s| (s.canary.clone(), s.c2s.clone(), s.s2c.clone(), s.end));
-            (found, dropped)
-        };
-        for (k_hex, can, polls) in dropped {
-            let _ = self.store.append_event(
-                "session_dropped",
-                false,
-                json!({ "sid": k_hex, "canary": can, "polls": polls }),
-            );
-        }
-        let Some((canary, c2s, s2c, end)) = found else {
+        let mut guard = self.inner.lock().ok()?;
+        let dropped = guard.evict_expired(now);
+        let Some(s) = guard.sessions.get_mut(&sid) else {
+            drop(guard);
+            self.flush_dropped(dropped);
             self.log_unauth(
                 "no-session",
                 src,
                 ua,
-                json!({ "sid": sid_hex, "blen": body.len() }),
+                json!({ "sid": hex::encode(sid), "blen": body.len() }),
             );
             return None;
         };
-        if now > end {
+        if now > s.end {
+            let (sid_hex, canary) = (s.sid_hex.clone(), s.canary.clone());
+            drop(guard);
+            self.flush_dropped(dropped);
             self.log_unauth(
                 "session-expired",
                 src,
@@ -429,8 +674,13 @@ impl SessionEngine {
             );
             return None;
         }
-
-        let Ok(plain) = c2s.open(&session_aad(b"c2s", &sid), &body[1 + SID_BYTES..]) else {
+        let Ok(plain) = s
+            .c2s
+            .open(&session_aad(b"c2s", &sid), &body[1 + SID_BYTES..])
+        else {
+            let (sid_hex, canary) = (s.sid_hex.clone(), s.canary.clone());
+            drop(guard);
+            self.flush_dropped(dropped);
             self.log_unauth(
                 "session-mac",
                 src,
@@ -439,7 +689,91 @@ impl SessionEngine {
             );
             return None;
         };
-        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(&plain) else {
+        let fast_kind_q = if let Some(q) = parse_fast_poll(&plain) {
+            Some(("p", q))
+        } else if let Ok(FastSessionMsg {
+            m: Some(kind @ ("p" | "bye")),
+            q: Some(q),
+        }) = serde_json::from_slice::<FastSessionMsg>(&plain)
+        {
+            Some((kind, q))
+        } else {
+            None
+        };
+        if let Some((kind, q)) = fast_kind_q {
+            if q <= s.last_q {
+                let (last_q, sid_hex, canary) = (s.last_q, s.sid_hex.clone(), s.canary.clone());
+                drop(guard);
+                self.flush_dropped(dropped);
+                self.log_unauth(
+                    "replay",
+                    src,
+                    ua,
+                    json!({ "sid": sid_hex, "canary": canary, "q": q, "last_q": last_q }),
+                );
+                return None;
+            }
+            s.last_q = q;
+            let wire = if kind == "p" {
+                s.polls += 1;
+                let inner = &mut *guard;
+                let s = inner.sessions.get(&sid)?;
+                self.log_authed_fast(
+                    &mut inner.timeline_log,
+                    "poll",
+                    &s.sid_hex,
+                    &s.canary,
+                    (src, ua),
+                    q,
+                    now_dur,
+                );
+                if !self.has_queue_dir(s) {
+                    seal_empty_reply(&s.s2c, &sid, q, now_dur)
+                } else {
+                    let delivered = self.deliver_locked(&s.queue_path, &s.sid_hex, &s.canary, q);
+                    seal_reply(&s.s2c, &sid, q, delivered, now_dur)
+                }
+            } else {
+                let removed = guard.sessions.remove(&sid)?;
+                guard.result_writes.retain(|(k, _), _| *k != sid);
+                self.log_authed_fast(
+                    &mut guard.timeline_log,
+                    "bye",
+                    &removed.sid_hex,
+                    &removed.canary,
+                    (src, ua),
+                    q,
+                    now_dur,
+                );
+                let delivered =
+                    self.deliver_locked(&removed.queue_path, &removed.sid_hex, &removed.canary, q);
+                seal_reply(&removed.s2c, &sid, q, delivered, now_dur)
+            };
+            drop(guard);
+            self.flush_dropped(dropped);
+            return wire;
+        }
+        self.handle_session_value(guard, dropped, sid, &plain, src, ua, now_dur)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_session_value(
+        &self,
+        mut guard: std::sync::MutexGuard<'_, Inner>,
+        dropped: Vec<(String, String, u64)>,
+        sid: [u8; SID_BYTES],
+        plain: &[u8],
+        src: &str,
+        ua: &str,
+        now_dur: Duration,
+    ) -> Option<Vec<u8>> {
+        let (sid_hex, canary) = {
+            let s = guard.sessions.get(&sid)?;
+            (s.sid_hex.clone(), s.canary.clone())
+        };
+        let Ok(Value::Object(map)) = serde_json::from_slice::<Value>(plain) else {
+            drop(guard);
+            self.flush_dropped(dropped);
             self.log_unauth(
                 "session-json",
                 src,
@@ -450,6 +784,8 @@ impl SessionEngine {
         };
         let msg = Value::Object(map);
         let Some(q) = msg.get("q").and_then(Value::as_u64) else {
+            drop(guard);
+            self.flush_dropped(dropped);
             self.log_unauth(
                 "replay",
                 src,
@@ -458,130 +794,117 @@ impl SessionEngine {
             );
             return None;
         };
-
-        let delivered = {
-            let mut guard = self.inner.lock().ok()?;
-            let s = guard.sessions.get_mut(&sid)?;
-            if now_epoch_f64() > s.end {
-                drop(guard);
-                self.log_unauth(
-                    "session-expired",
-                    src,
-                    ua,
-                    json!({ "sid": sid_hex, "canary": canary }),
-                );
-                return None;
+        let s = guard.sessions.get_mut(&sid)?;
+        if q <= s.last_q {
+            let last_q = s.last_q;
+            drop(guard);
+            self.flush_dropped(dropped);
+            self.log_unauth(
+                "replay",
+                src,
+                ua,
+                json!({ "sid": sid_hex, "canary": canary, "q": q, "last_q": last_q }),
+            );
+            return None;
+        }
+        s.last_q = q;
+        let queue_path = s.queue_path.clone();
+        let s2c = s.s2c.clone();
+        match msg.get("m").and_then(Value::as_str).unwrap_or("") {
+            "hi" => self.log_authed(
+                "beacon_hi",
+                &sid_hex,
+                &canary,
+                (src, ua),
+                q,
+                json!({ "tok": msg.get("tok") }),
+            ),
+            "p" => {
+                s.polls += 1;
+                self.log_authed("poll", &sid_hex, &canary, (src, ua), q, json!({}));
             }
-            if q <= s.last_q {
-                let last_q = s.last_q;
-                drop(guard);
-                self.log_unauth(
-                    "replay",
-                    src,
-                    ua,
-                    json!({ "sid": sid_hex, "canary": canary, "q": q, "last_q": last_q }),
-                );
-                return None;
-            }
-            s.last_q = q;
-            match msg.get("m").and_then(Value::as_str).unwrap_or("") {
-                "hi" => self.log_authed(
-                    "beacon_hi",
-                    &sid_hex,
-                    &canary,
-                    (src, ua),
-                    q,
-                    json!({ "tok": msg.get("tok") }),
-                ),
-                "p" => {
-                    s.polls += 1;
-                    self.log_authed("poll", &sid_hex, &canary, (src, ua), q, json!({}));
+            m @ ("r" | "x") => {
+                let raw_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
+                let tid = if is_valid_id(raw_id) {
+                    raw_id.to_string()
+                } else {
+                    format!(
+                        "bad-id-{}",
+                        &hex::encode(sha256(&[raw_id.as_bytes()]))[..12]
+                    )
+                };
+                let (t_recv, iso) = now_iso();
+                let mut rec = msg.clone();
+                if let Value::Object(m_obj) = &mut rec {
+                    m_obj.extend([
+                        ("id".into(), json!(tid)),
+                        ("ts".into(), json!(iso)),
+                        ("t_recv".into(), json!((t_recv * 1000.0).round() / 1000.0)),
+                        ("src".into(), json!(src)),
+                        ("sid".into(), json!(sid_hex)),
+                        ("canary".into(), json!(canary)),
+                    ]);
                 }
-                m @ ("r" | "x") => {
-                    let raw_id = msg.get("id").and_then(Value::as_str).unwrap_or("");
-                    let tid = if is_valid_id(raw_id) {
-                        raw_id.to_string()
+                let rd = self
+                    .store
+                    .v2_dir()
+                    .join("results")
+                    .join(&canary)
+                    .join(&sid_hex);
+                let already = guard.result_writes.contains_key(&(sid, tid.clone()))
+                    || rd.join(format!("{tid}.json")).exists()
+                    || rd.join(format!("{tid}.rej.json")).exists();
+                let suffix = if m == "r" { ".json" } else { ".rej.json" };
+                let written = !already
+                    && write_json_once(&rd.join(format!("{tid}{suffix}")), &rec, 0o600)
+                        .unwrap_or(false);
+                if written {
+                    let e = guard.result_writes.entry((sid, tid.clone())).or_insert(0);
+                    *e += 1;
+                    if let Some(tr) = &self.trace {
+                        tr.record_action("BeginWriteResult", json!({ "resultExists": true, "resultWrites": *e, "tmpCollision": false }));
+                    }
+                }
+                self.log_authed(
+                    if m == "r" {
+                        "result"
                     } else {
-                        format!(
-                            "bad-id-{}",
-                            &hex::encode(sha256(&[raw_id.as_bytes()]))[..12]
-                        )
-                    };
-                    let (t_recv, iso) = now_iso();
-                    let mut rec = msg.clone();
-                    if let Value::Object(m_obj) = &mut rec {
-                        m_obj.extend([
-                            ("id".into(), json!(tid)),
-                            ("ts".into(), json!(iso)),
-                            ("t_recv".into(), json!((t_recv * 1000.0).round() / 1000.0)),
-                            ("src".into(), json!(src)),
-                            ("sid".into(), json!(sid_hex)),
-                            ("canary".into(), json!(canary)),
-                        ]);
-                    }
-                    let rd = self
-                        .store
-                        .v2_dir()
-                        .join("results")
-                        .join(&canary)
-                        .join(&sid_hex);
-                    let already = guard.result_writes.contains_key(&(sid, tid.clone()))
-                        || rd.join(format!("{tid}.json")).exists()
-                        || rd.join(format!("{tid}.rej.json")).exists();
-                    let suffix = if m == "r" { ".json" } else { ".rej.json" };
-                    let written = !already
-                        && write_json_once(&rd.join(format!("{tid}{suffix}")), &rec, 0o600)
-                            .unwrap_or(false);
-                    if written {
-                        let e = guard.result_writes.entry((sid, tid.clone())).or_insert(0);
-                        *e += 1;
-                        if let Some(tr) = &self.trace {
-                            tr.record_action("BeginWriteResult", json!({ "resultExists": true, "resultWrites": *e, "tmpCollision": false }));
-                        }
-                    }
-                    self.log_authed(
-                        if m == "r" {
-                            "result"
-                        } else {
-                            "directive_rejected"
-                        },
-                        &sid_hex,
-                        &canary,
-                        (src, ua),
-                        q,
-                        json!({ "id": tid, "written": written }),
-                    );
-                }
-                "bye" => {
-                    guard.sessions.remove(&sid);
-                    guard.result_writes.retain(|(s, _), _| *s != sid);
-                    self.log_authed("bye", &sid_hex, &canary, (src, ua), q, json!({}));
-                }
-                other => self.log_authed(
-                    "msg",
+                        "directive_rejected"
+                    },
                     &sid_hex,
                     &canary,
                     (src, ua),
                     q,
-                    json!({ "m": other.chars().take(20).collect::<String>() }),
-                ),
+                    json!({ "id": tid, "written": written }),
+                );
             }
-            self.deliver_locked(&sid_hex, &canary, q)
-        };
-
-        let reply_bytes =
-            serde_json::to_vec(&json!({ "q": q, "t": delivered, "now": now_epoch_f64() })).ok()?;
-        Some(s2c.seal(&session_aad(b"s2c", &sid), &reply_bytes))
+            "bye" => {
+                guard.sessions.remove(&sid);
+                guard.result_writes.retain(|(k, _), _| *k != sid);
+                self.log_authed("bye", &sid_hex, &canary, (src, ua), q, json!({}));
+            }
+            other => self.log_authed(
+                "msg",
+                &sid_hex,
+                &canary,
+                (src, ua),
+                q,
+                json!({ "m": other.chars().take(20).collect::<String>() }),
+            ),
+        }
+        let delivered = self.deliver_locked(&queue_path, &sid_hex, &canary, q);
+        drop(guard);
+        self.flush_dropped(dropped);
+        seal_reply(&s2c, &sid, q, delivered, now_dur)
     }
 
-    fn deliver_locked(&self, sid_hex: &str, canary: &str, q: u64) -> Vec<Value> {
-        let qd = self.store.v2_dir().join("queue").join(sid_hex);
-        if fs::metadata(&qd).is_err() {
+    fn deliver_locked(&self, qd: &Path, sid_hex: &str, canary: &str, q: u64) -> Vec<Value> {
+        if fs::metadata(qd).is_err() {
             return Vec::new();
         }
         let is_item = |n: &str| n.ends_with(".json") && !n.starts_with('.');
         if self.trace.is_none()
-            && !fs::read_dir(&qd).ok().is_some_and(|mut rd| {
+            && !fs::read_dir(qd).ok().is_some_and(|mut rd| {
                 rd.any(|e| {
                     e.ok()
                         .and_then(|e| e.file_name().into_string().ok())
@@ -594,7 +917,7 @@ impl SessionEngine {
         let Ok(_flock) = self.store.lock() else {
             return Vec::new();
         };
-        let Ok(entries) = fs::read_dir(&qd) else {
+        let Ok(entries) = fs::read_dir(qd) else {
             return Vec::new();
         };
         let mut names: Vec<String> = entries
@@ -1115,8 +1438,10 @@ mod tests {
             sessions: HashMap::new(),
             expiry_heap: BinaryHeap::new(),
             result_writes: HashMap::new(),
+            timeline_log: None,
         };
         let sid = [9u8; SID_BYTES];
+        let sid_hex = hex::encode(sid);
         let end = 1_000.000_5_f64;
         let key = AeadKey::new(&[1u8; 32]);
         inner.sessions.insert(
@@ -1128,6 +1453,9 @@ mod tests {
                 last_q: 0,
                 end,
                 polls: 0,
+                sid_cstr: make_sid_cstr(&sid_hex),
+                sid_hex,
+                queue_path: PathBuf::new(),
             },
         );
         inner

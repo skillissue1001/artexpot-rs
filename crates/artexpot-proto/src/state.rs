@@ -16,7 +16,7 @@ use std::{
 use std::{
     net::IpAddr,
     os::unix::{
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         io::AsRawFd,
     },
     path::{Component, Path, PathBuf},
@@ -24,15 +24,86 @@ use std::{
         Arc, LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use thiserror::Error;
 pub const DEFAULT_MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
-struct OpenLog {
+pub(crate) struct OpenLog {
     file: File,
     dev: u64,
     ino: u64,
+    written_bytes: u64,
+    last_stat_bytes: u64,
+    unverified_writes: u32,
+    last_stat: Instant,
+}
+impl OpenLog {
+    pub(crate) fn write_raw(
+        slot: &mut Option<Self>,
+        path: &Path,
+        payload: &[u8],
+        max_bytes: u64,
+    ) -> io::Result<()> {
+        let limit = max_bytes.max(1);
+        if let Some(e) = slot.as_mut()
+            && e.try_write(path, payload, limit)?
+        {
+            return Ok(());
+        }
+        *slot = Self::open_and_write(path, payload, limit)?;
+        Ok(())
+    }
+    fn try_write(&mut self, path: &Path, payload: &[u8], limit: u64) -> io::Result<bool> {
+        let plen = payload.len() as u64;
+        let stat_budget = (limit / 8).clamp(1, 65_536);
+        let skip_stat = self.written_bytes.saturating_add(plen) < limit
+            && self.unverified_writes < 128
+            && self.written_bytes.saturating_sub(self.last_stat_bytes) < stat_budget
+            && self.last_stat.elapsed() < Duration::from_millis(50);
+        if skip_stat {
+            self.file.write_all(payload)?;
+            self.written_bytes = self.written_bytes.saturating_add(plen);
+            self.unverified_writes += 1;
+            return Ok(true);
+        }
+        if let Ok(m) = fs::metadata(path)
+            && m.dev() == self.dev
+            && m.ino() == self.ino
+            && m.len() < limit
+        {
+            self.file.write_all(payload)?;
+            self.written_bytes = m.len().saturating_add(plen);
+            self.last_stat_bytes = m.len();
+            self.unverified_writes = 0;
+            self.last_stat = Instant::now();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn open_and_write(path: &Path, payload: &[u8], limit: u64) -> io::Result<Option<Self>> {
+        ensure_parent(path)?;
+        let _guard = FileLock::acquire(&lock_path_for(path, "rot"))?;
+        if let Ok(m) = fs::metadata(path)
+            && m.len() >= limit
+        {
+            fs::rename(path, rotated_log_path(path))?;
+        }
+        let mut f = OpenOptions::new().create(true).append(true).open(path)?;
+        f.write_all(payload)?;
+        Ok(f.metadata().ok().map(|m| {
+            let len = m.len();
+            Self {
+                file: f,
+                dev: m.dev(),
+                ino: m.ino(),
+                written_bytes: len,
+                last_stat_bytes: len,
+                unverified_writes: 0,
+                last_stat: Instant::now(),
+            }
+        }))
+    }
 }
 static LOG_CACHE: LazyLock<Mutex<HashMap<PathBuf, OpenLog>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -117,6 +188,40 @@ pub fn format_utc_iso_millis(ts: i64, ms: u32) -> String {
     let (y, m, d, h, mi, s, _) = utc_parts(ts);
     format!("{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z")
 }
+pub(crate) fn write_utc_iso_millis(w: &mut impl Write, ts: i64, ms: u32) -> io::Result<()> {
+    let (y, m, d, h, mi, s, _) = utc_parts(ts);
+    if (0..=9999).contains(&y) {
+        let y = y as u32;
+        let buf = [
+            b'0' + (y / 1000) as u8,
+            b'0' + ((y / 100) % 10) as u8,
+            b'0' + ((y / 10) % 10) as u8,
+            b'0' + (y % 10) as u8,
+            b'-',
+            b'0' + (m / 10) as u8,
+            b'0' + (m % 10) as u8,
+            b'-',
+            b'0' + (d / 10) as u8,
+            b'0' + (d % 10) as u8,
+            b'T',
+            b'0' + (h / 10) as u8,
+            b'0' + (h % 10) as u8,
+            b':',
+            b'0' + (mi / 10) as u8,
+            b'0' + (mi % 10) as u8,
+            b':',
+            b'0' + (s / 10) as u8,
+            b'0' + (s % 10) as u8,
+            b'.',
+            b'0' + (ms / 100) as u8,
+            b'0' + ((ms / 10) % 10) as u8,
+            b'0' + (ms % 10) as u8,
+            b'Z',
+        ];
+        return w.write_all(&buf);
+    }
+    write!(w, "{y:04}-{m:02}-{d:02}T{h:02}:{mi:02}:{s:02}.{ms:03}Z")
+}
 pub fn format_utc_http_date(ts: i64) -> String {
     const W: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const M: [&str; 12] = [
@@ -146,7 +251,7 @@ pub fn now_iso() -> (f64, String) {
     )
 }
 
-pub fn write_bytes_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+fn write_bytes_atomic_impl(path: &Path, data: &[u8], mode: u32, sync: bool) -> io::Result<()> {
     ensure_parent(path)?;
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_file_name(format!(
@@ -162,13 +267,19 @@ pub fn write_bytes_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()>
             .open(&tmp)?;
         f.set_permissions(fs::Permissions::from_mode(mode))?;
         f.write_all(data)?;
-        f.sync_data()
+        if sync {
+            f.sync_data()?;
+        }
+        Ok(())
     })()
     .and_then(|()| fs::rename(&tmp, path));
     if res.is_err() {
         let _ = fs::remove_file(&tmp);
     }
     res
+}
+pub fn write_bytes_atomic(path: &Path, data: &[u8], mode: u32) -> io::Result<()> {
+    write_bytes_atomic_impl(path, data, mode, true)
 }
 pub fn read_secret_file(path: &Path) -> io::Result<String> {
     let mut f = OpenOptions::new()
@@ -361,44 +472,36 @@ impl<T: DeserializeOwned> CachedJson<T> {
         Ok(true)
     }
 }
-pub fn append_jsonl_bounded(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
-    let (limit, mut payload) = (max_bytes.max(1), Vec::with_capacity(line.len() + 1));
-    payload.extend_from_slice(line.as_bytes());
-    payload.push(b'\n');
+fn append_jsonl_raw_bounded(path: &Path, payload: &[u8], max_bytes: u64) -> io::Result<()> {
+    let limit = max_bytes.max(1);
     if let Ok(mut c) = LOG_CACHE.lock()
         && let Some(e) = c.get_mut(path)
-        && let Ok(m) = fs::metadata(path)
-        && m.dev() == e.dev
-        && m.ino() == e.ino
-        && m.len() < limit
+        && e.try_write(path, payload, limit)?
     {
-        return e.file.write_all(&payload);
+        return Ok(());
     }
-    ensure_parent(path)?;
-    let _guard = FileLock::acquire(&lock_path_for(path, "rot"))?;
-    if let Ok(m) = fs::metadata(path)
-        && m.len() >= limit
-    {
-        fs::rename(path, rotated_log_path(path))?;
-    }
-    let mut f = OpenOptions::new().create(true).append(true).open(path)?;
-    f.write_all(&payload)?;
-    if let Ok(m) = f.metadata()
+    if let Some(open) = OpenLog::open_and_write(path, payload, limit)?
         && let Ok(mut c) = LOG_CACHE.lock()
     {
         if c.len() >= 64 && !c.contains_key(path) {
             c.clear();
         }
-        c.insert(
-            path.to_path_buf(),
-            OpenLog {
-                file: f,
-                dev: m.dev(),
-                ino: m.ino(),
-            },
-        );
+        c.insert(path.to_path_buf(), open);
     }
     Ok(())
+}
+pub fn append_jsonl_bounded(path: &Path, line: &str, max_bytes: u64) -> io::Result<()> {
+    let b = line.as_bytes();
+    if b.len() < 4096 {
+        let mut stack = [0u8; 4096];
+        stack[..b.len()].copy_from_slice(b);
+        stack[b.len()] = b'\n';
+        return append_jsonl_raw_bounded(path, &stack[..b.len() + 1], max_bytes);
+    }
+    let mut payload = Vec::with_capacity(b.len() + 1);
+    payload.extend_from_slice(b);
+    payload.push(b'\n');
+    append_jsonl_raw_bounded(path, &payload, max_bytes)
 }
 pub fn append_jsonl_default(path: &Path, line: &str) -> io::Result<()> {
     append_jsonl_bounded(path, line, configured_max_log_bytes())
@@ -461,20 +564,8 @@ struct FileCursor {
     dev: u64,
     ino: u64,
     off: u64,
-    needs_newline: bool,
 }
 impl FileCursor {
-    fn open_at_eof(path: &Path, needs_newline: bool) -> io::Result<Self> {
-        let f = File::open(path)?;
-        let m = f.metadata()?;
-        Ok(Self {
-            dev: m.dev(),
-            ino: m.ino(),
-            off: m.len(),
-            file: Some(f),
-            needs_newline,
-        })
-    }
     fn reset(&mut self) {
         *self = Self::default();
     }
@@ -503,7 +594,6 @@ fn read_incremental_lines(
             ino: fm.ino(),
             off: 0,
             file: Some(f),
-            needs_newline: false,
         };
         on_ev(None);
         if fm.len() == 0 {
@@ -521,7 +611,6 @@ fn read_incremental_lines(
             reader.read_line(&mut line)? > 0
         } {
             cur.off += line.len() as u64;
-            cur.needs_newline = !line.ends_with('\n');
             on_ev(Some(&line));
         }
         Ok(())
@@ -688,12 +777,79 @@ impl ReplayIndex {
         }
     }
 }
+const REPLAY_SLAB_SIZE: u64 = 65_536;
+static SPACE_SLAB: [u8; REPLAY_SLAB_SIZE as usize] = [b' '; REPLAY_SLAB_SIZE as usize];
+
+struct HeldFlock {
+    fd: i32,
+}
+impl HeldFlock {
+    fn lock(file: &File) -> io::Result<Self> {
+        let fd = file.as_raw_fd();
+        loop {
+            if unsafe { libc::flock(fd, libc::LOCK_EX) } == 0 {
+                return Ok(Self { fd });
+            }
+            let e = io::Error::last_os_error();
+            if e.kind() != ErrorKind::Interrupted {
+                return Err(e);
+            }
+        }
+    }
+}
+impl Drop for HeldFlock {
+    fn drop(&mut self) {
+        unsafe {
+            libc::flock(self.fd, libc::LOCK_UN);
+        }
+    }
+}
+
+fn read_at_fill(f: &File, mut off: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        match f.read_at(&mut buf[total..], off) {
+            Ok(0) => break,
+            Ok(n) => {
+                total += n;
+                off += n as u64;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(total)
+}
+
+fn write_slab_tail(f: &File, mut off: u64, new_alloc: u64) -> io::Result<()> {
+    let pad_end = new_alloc - 1;
+    while off < pad_end {
+        let chunk = ((pad_end - off) as usize).min(SPACE_SLAB.len());
+        f.write_all_at(&SPACE_SLAB[..chunk], off)?;
+        off += chunk as u64;
+    }
+    f.write_all_at(b"\n", pad_end)
+}
+
+#[derive(Clone, Copy)]
+struct ReplayScanCtx {
+    now: i64,
+    offset: i64,
+    max_entries: usize,
+}
+
 #[derive(Default)]
 struct ReplayInner {
+    lock_file: Option<File>,
     index: ReplayIndex,
     disk_lines: usize,
-    cur: FileCursor,
-    append_file: Option<File>,
+    file: Option<File>,
+    writable: bool,
+    dev: u64,
+    ino: u64,
+    write_off: u64,
+    alloc_len: u64,
+    needs_newline: bool,
 }
 fn parse_replay_line(line: &str) -> Option<(&str, i64)> {
     let mut p = line.split_whitespace();
@@ -704,6 +860,220 @@ fn parse_replay_line(line: &str) -> Option<(&str, i64)> {
     v.parse().ok().map(|v| (k, v))
 }
 impl ReplayInner {
+    fn reset_file_state(&mut self) {
+        self.file = None;
+        self.writable = false;
+        self.dev = 0;
+        self.ino = 0;
+        self.write_off = 0;
+        self.alloc_len = 0;
+        self.needs_newline = false;
+    }
+    fn reset_all(&mut self) {
+        self.index.clear();
+        self.disk_lines = 0;
+        self.reset_file_state();
+    }
+    fn ingest_line(&mut self, raw: &[u8], ctx: ReplayScanCtx) {
+        let Ok(s) = std::str::from_utf8(raw) else {
+            if !raw.iter().all(u8::is_ascii_whitespace) {
+                self.disk_lines += 1;
+            }
+            return;
+        };
+        if !s.trim().is_empty() {
+            self.disk_lines += 1;
+        }
+        if let Some((k, v)) = parse_replay_line(s) {
+            self.index
+                .insert(k, v.saturating_add(ctx.offset), ctx.now, ctx.max_entries);
+        }
+    }
+    fn scan_range(
+        &mut self,
+        start_off: u64,
+        file_len: u64,
+        initial: Option<&[u8]>,
+        stop_on_pad: bool,
+        ctx: ReplayScanCtx,
+    ) -> io::Result<()> {
+        let mut pos = start_off;
+        let mut last_content_end = self.write_off;
+        let mut last_byte = None;
+        let mut consec_spaces = 0u32;
+        let mut line_buf = Vec::with_capacity(128);
+        let mut chunk_buf = [0u8; 4096];
+        let mut init_slice = initial;
+        while pos < file_len {
+            let chunk: &[u8] = if let Some(init) = init_slice.take() {
+                init
+            } else {
+                let f = self.file.as_ref().unwrap();
+                let to_read = ((file_len - pos) as usize).min(chunk_buf.len());
+                let n = read_at_fill(f, pos, &mut chunk_buf[..to_read])?;
+                if n == 0 {
+                    break;
+                }
+                &chunk_buf[..n]
+            };
+            for (idx, &b) in chunk.iter().enumerate() {
+                let byte_off = pos + idx as u64;
+                last_byte = Some(b);
+                if b == b' ' {
+                    consec_spaces += 1;
+                    if consec_spaces == 1 {
+                        line_buf.push(b);
+                    } else if stop_on_pad {
+                        if !line_buf.is_empty() {
+                            self.ingest_line(&line_buf, ctx);
+                            line_buf.clear();
+                        }
+                        self.write_off = last_content_end;
+                        return Ok(());
+                    }
+                    continue;
+                }
+                consec_spaces = 0;
+                if b == b'\n' {
+                    if !line_buf.is_empty() {
+                        self.ingest_line(&line_buf, ctx);
+                        line_buf.clear();
+                    }
+                } else {
+                    if !matches!(b, b'\r' | b'\t') {
+                        last_content_end = byte_off + 1;
+                    }
+                    line_buf.push(b);
+                }
+            }
+            pos += chunk.len() as u64;
+        }
+        if !line_buf.is_empty() {
+            self.ingest_line(&line_buf, ctx);
+        }
+        self.write_off = last_content_end;
+        self.alloc_len = file_len;
+        self.needs_newline = last_byte.is_some_and(|b| b != b'\n');
+        Ok(())
+    }
+    fn sync_file(
+        &mut self,
+        path: &Path,
+        now: i64,
+        offset: i64,
+        max_entries: usize,
+    ) -> io::Result<()> {
+        let ctx = ReplayScanCtx {
+            now,
+            offset,
+            max_entries,
+        };
+        let m = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                self.reset_all();
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        if !m.is_file() {
+            return Err(io::Error::from_raw_os_error(libc::EISDIR));
+        }
+        let same_file = self.file.as_ref().is_some_and(|f| {
+            f.metadata().is_ok_and(|fm| {
+                fm.nlink() > 0
+                    && m.dev() == self.dev
+                    && m.ino() == self.ino
+                    && m.len() >= self.alloc_len
+            })
+        });
+        if !same_file {
+            let (f, writable) = match OpenOptions::new().read(true).write(true).open(path) {
+                Ok(f) => (f, true),
+                Err(e) if e.kind() == ErrorKind::PermissionDenied => (File::open(path)?, false),
+                Err(e) => return Err(e),
+            };
+            let fm = f.metadata()?;
+            self.reset_all();
+            self.dev = fm.dev();
+            self.ino = fm.ino();
+            self.alloc_len = fm.len();
+            self.file = Some(f);
+            self.writable = writable;
+            if fm.len() == 0 {
+                return Ok(());
+            }
+            let res = self.scan_range(0, fm.len(), None, false, ctx);
+            if res.is_err() {
+                self.reset_all();
+            }
+            return res;
+        }
+        let file_len = m.len();
+        if file_len == self.alloc_len {
+            if self.write_off >= file_len {
+                return Ok(());
+            }
+            let mut probe = [0u8; 4096];
+            let to_read = ((file_len - self.write_off) as usize).min(probe.len());
+            let n = read_at_fill(
+                self.file.as_ref().unwrap(),
+                self.write_off,
+                &mut probe[..to_read],
+            )?;
+            if n == 0
+                || probe[0] == b' '
+                || (n == 1 && probe[0] == b'\n' && self.write_off + 1 == file_len)
+            {
+                return Ok(());
+            }
+            let start = self.write_off;
+            return self.scan_range(start, file_len, Some(&probe[..n]), true, ctx);
+        }
+        let start = self.write_off;
+        self.scan_range(start, file_len, None, false, ctx)
+    }
+    fn write_record_slab(&mut self, path: &Path, rec: &[u8]) -> io::Result<()> {
+        if self.file.is_none() || !self.writable {
+            ensure_parent(path)?;
+            let f = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .mode(0o600)
+                .open(path)?;
+            let fm = f.metadata()?;
+            self.dev = fm.dev();
+            self.ino = fm.ino();
+            self.alloc_len = fm.len();
+            self.file = Some(f);
+            self.writable = true;
+        }
+        let end_off = self.write_off + rec.len() as u64;
+        let f = self.file.as_ref().unwrap();
+        let res = if end_off < self.alloc_len && !self.needs_newline {
+            f.write_all_at(rec, self.write_off)
+                .and_then(|()| f.sync_data())
+                .map(|()| {
+                    self.write_off = end_off;
+                })
+        } else {
+            let new_alloc = (end_off + 1).div_ceil(REPLAY_SLAB_SIZE) * REPLAY_SLAB_SIZE;
+            f.write_all_at(rec, self.write_off)
+                .and_then(|()| write_slab_tail(f, end_off, new_alloc))
+                .and_then(|()| f.sync_data())
+                .map(|()| {
+                    self.write_off = end_off;
+                    self.alloc_len = new_alloc;
+                    self.needs_newline = false;
+                })
+        };
+        if res.is_err() {
+            self.reset_file_state();
+        }
+        res
+    }
     fn compact_file(&mut self, path: &Path, now: i64, offset: i64) -> io::Result<usize> {
         self.index.retain_and_rebuild(now);
         let mut buf = String::with_capacity(self.index.len() * 48);
@@ -714,8 +1084,22 @@ impl ReplayInner {
             );
         }
         write_bytes_atomic(path, buf.as_bytes(), 0o600)?;
-        (self.append_file, self.disk_lines) = (None, self.index.len());
-        self.cur = FileCursor::open_at_eof(path, false).unwrap_or_default();
+        self.disk_lines = self.index.len();
+        self.reset_file_state();
+        if let Ok(f) = OpenOptions::new().read(true).write(true).open(path)
+            && let Ok(fm) = f.metadata()
+        {
+            self.dev = fm.dev();
+            self.ino = fm.ino();
+            self.alloc_len = fm.len();
+            self.write_off = if buf.is_empty() {
+                0
+            } else {
+                (buf.len() - 1) as u64
+            };
+            self.file = Some(f);
+            self.writable = true;
+        }
         Ok(self.index.len())
     }
 }
@@ -739,7 +1123,7 @@ impl ReplayLog {
         };
         if log.existed_on_load {
             log.with_locked(now, |g| {
-                if g.disk_lines > g.index.len() || g.cur.needs_newline {
+                if g.disk_lines > g.index.len() || g.needs_newline {
                     let _ = g.compact_file(&log.path, now, log.offset);
                 }
                 Ok(())
@@ -758,28 +1142,23 @@ impl ReplayLog {
         now: i64,
         f: impl FnOnce(&mut ReplayInner) -> io::Result<R>,
     ) -> io::Result<R> {
-        let _flock = FileLock::acquire(&self.lock_path)?;
         let mut guard = self
             .inner
             .lock()
             .map_err(|_| io::Error::other("replay lock poisoned"))?;
         let g = &mut *guard;
-        read_incremental_lines(&self.path, &mut g.cur, |ev| match ev {
-            None => {
-                g.index.clear();
-                g.disk_lines = 0;
-                g.append_file = None;
-            }
-            Some(l) => {
-                if !l.trim().is_empty() {
-                    g.disk_lines += 1;
-                }
-                if let Some((k, v)) = parse_replay_line(l) {
-                    g.index
-                        .insert(k, v.saturating_add(self.offset), now, self.max_entries);
-                }
-            }
-        })?;
+        if g.lock_file.is_none() {
+            ensure_parent(&self.lock_path)?;
+            let lf = OpenOptions::new()
+                .create(true)
+                .read(true)
+                .write(true)
+                .truncate(false)
+                .open(&self.lock_path)?;
+            g.lock_file = Some(lf);
+        }
+        let _flock = HeldFlock::lock(g.lock_file.as_ref().unwrap())?;
+        g.sync_file(&self.path, now, self.offset, self.max_entries)?;
         f(g)
     }
     pub fn record(&self, key: &str, expiry: i64, now: i64) -> io::Result<bool> {
@@ -791,28 +1170,20 @@ impl ReplayLog {
             if g.index.is_live(key, now) {
                 return Ok(false);
             }
-            if g.append_file.is_none() {
-                ensure_parent(&self.path)?;
-                let f = OpenOptions::new()
-                    .create(true)
-                    .append(true)
-                    .mode(0o600)
-                    .open(&self.path)?;
-                if g.cur.file.is_none() {
-                    g.cur = FileCursor::open_at_eof(&self.path, false)?;
-                }
-                g.append_file = Some(f);
-            }
-            let prefix = if g.cur.needs_newline { "\n" } else { "" };
-            let line = format!("{prefix}{key} {}\n", expiry.saturating_sub(self.offset));
-            let f = g.append_file.as_mut().unwrap();
-            if let Err(e) = f.write_all(line.as_bytes()).and_then(|()| f.sync_data()) {
-                g.append_file = None;
-                g.cur.reset();
-                return Err(e);
-            }
-            g.cur.off += line.len() as u64;
-            g.cur.needs_newline = false;
+            let stored_val = expiry.saturating_sub(self.offset);
+            let prefix = if g.write_off > 0 { "\n" } else { "" };
+            let mut stack = [0u8; 256];
+            let mut heap = Vec::new();
+            let rec: &[u8] = if key.len() <= 220 {
+                let mut cur = io::Cursor::new(&mut stack[..]);
+                write!(cur, "{prefix}{key} {stored_val}")?;
+                let n = cur.position() as usize;
+                &stack[..n]
+            } else {
+                write!(heap, "{prefix}{key} {stored_val}")?;
+                &heap
+            };
+            g.write_record_slab(&self.path, rec)?;
             g.disk_lines += 1;
             g.index.insert(key, expiry, now, self.max_entries);
             if g.disk_lines >= self.compact_threshold
@@ -931,6 +1302,18 @@ pub struct QueuedDirective {
 
 pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T, mode: u32) -> Result<(), StateError> {
     Ok(write_bytes_atomic(path, &serde_json::to_vec(val)?, mode)?)
+}
+pub(crate) fn write_json_atomic_nosync<T: Serialize>(
+    path: &Path,
+    val: &T,
+    mode: u32,
+) -> Result<(), StateError> {
+    Ok(write_bytes_atomic_impl(
+        path,
+        &serde_json::to_vec(val)?,
+        mode,
+        false,
+    )?)
 }
 pub fn write_json_once<T: Serialize>(path: &Path, val: &T, mode: u32) -> Result<bool, StateError> {
     ensure_parent(path)?;
@@ -1323,13 +1706,17 @@ mod tests {
         assert!(!log.record("old_live", 1200, 1000).unwrap());
         assert_eq!(fs::read_to_string(&p).unwrap(), "old_live 1100\n");
         assert!(log.record("new", 1300, 1000).unwrap());
-        assert!(fs::read_to_string(&p).unwrap().ends_with("new 1300\n"));
+        let raw_p = fs::read_to_string(&p).unwrap();
+        assert!(raw_p.ends_with('\n'));
+        assert_eq!(raw_p.lines().last().map(str::trim), Some("new 1300"));
         let q = dir.path().join("seen_nonces.log");
         fs::write(&q, "edge:n1 1000\n").unwrap();
         let nonces = ReplayLog::open(&q, 100, 10, 60, 1050).unwrap();
         assert!(!nonces.record("edge:n1", 1110, 1050).unwrap());
         assert!(nonces.record("edge:n2", 1110, 1050).unwrap());
-        assert!(fs::read_to_string(&q).unwrap().ends_with("edge:n2 1050\n"));
+        let raw_q = fs::read_to_string(&q).unwrap();
+        assert!(raw_q.ends_with('\n'));
+        assert_eq!(raw_q.lines().last().map(str::trim), Some("edge:n2 1050"));
         assert!(nonces.record("edge:n1", 1121, 1061).unwrap());
         assert!(nonces.record("has space", 1, 0).is_err());
     }

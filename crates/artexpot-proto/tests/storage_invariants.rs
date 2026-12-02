@@ -477,3 +477,118 @@ fn replay_log_reload_prunes_expired_before_evicting_live_entries() {
         "live entry 'victim' evicted during incremental reload while expired entries remained: via_b={via_b}, via_a={via_a}"
     );
 }
+
+#[test]
+fn replay_log_cross_instance_sees_pwrite_in_preallocated_slab_same_size() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("slab.log");
+    let a = ReplayLog::open(&p, 10_000, 100_000, 0, 1000).unwrap();
+    let b = ReplayLog::open(&p, 10_000, 100_000, 0, 1000).unwrap();
+
+    assert!(a.record("k0", 5000, 1000).unwrap());
+    let slab_len = fs::metadata(&p).unwrap().len();
+    assert_eq!(slab_len, 65_536);
+    assert!(!b.record("k0", 5000, 1000).unwrap());
+
+    for i in 1..50 {
+        let ka = format!("a{i:03}");
+        let kb = format!("b{i:03}");
+        assert!(a.record(&ka, 5000, 1000).unwrap());
+        assert_eq!(fs::metadata(&p).unwrap().len(), slab_len);
+        assert!(
+            !b.record(&ka, 5000, 1000).unwrap(),
+            "instance B missed instance A pwrite {ka} inside same-size slab"
+        );
+        assert!(b.record(&kb, 5000, 1000).unwrap());
+        assert_eq!(fs::metadata(&p).unwrap().len(), slab_len);
+        assert!(
+            !a.record(&kb, 5000, 1000).unwrap(),
+            "instance A missed instance B pwrite {kb} inside same-size slab"
+        );
+    }
+
+    // Cross the 64 KiB slab boundary and verify peer sync + reopen across boundary.
+    for i in 0..1000 {
+        let k = format!("{i:064x}");
+        assert!(a.record(&k, 5000, 1000).unwrap());
+    }
+    let grown_len = fs::metadata(&p).unwrap().len();
+    assert!(
+        grown_len >= 131_072,
+        "expected slab growth, got {grown_len}"
+    );
+    assert!(!b.record(&format!("{:064x}", 0), 5000, 1000).unwrap());
+    assert!(!b.record(&format!("{:064x}", 999), 5000, 1000).unwrap());
+
+    let c = ReplayLog::open(&p, 10_000, 100_000, 0, 1000).unwrap();
+    assert!(!c.record("k0", 5000, 1000).unwrap());
+    assert!(!c.record("a049", 5000, 1000).unwrap());
+    assert!(!c.record("b049", 5000, 1000).unwrap());
+    assert!(!c.record(&format!("{:064x}", 999), 5000, 1000).unwrap());
+}
+
+#[test]
+fn replay_log_preallocated_slab_preserves_exact_line_count_and_utf8() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("lines.log");
+    let log = ReplayLog::open(&p, 1000, 10_000, 0, 1000).unwrap();
+    for i in 0..25 {
+        assert!(
+            log.record(&format!("entry_{i:02}"), 5000 + i, 1000)
+                .unwrap()
+        );
+    }
+    let raw = fs::read_to_string(&p).unwrap();
+    assert_eq!(raw.len(), 65_536);
+    assert!(raw.ends_with('\n'));
+    assert_eq!(raw.lines().count(), 25);
+    for (i, line) in raw.lines().enumerate() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        assert_eq!(
+            parts,
+            vec![format!("entry_{i:02}"), format!("{}", 5000 + i as i64)]
+        );
+    }
+}
+
+#[test]
+fn session_fast_poll_and_bye_preserve_timeline_schema_and_escaping() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::new(tmp.path().join("v2"));
+    let s_pub = store.init("/v2/telemetry", 600).unwrap();
+    store.register("selftest-fast-1", 3600, 1, false).unwrap();
+    let engine = SessionEngine::load(store.clone(), b"ok".to_vec()).unwrap();
+    let (hs, x, a, z) = LoopbackClient::build_handshake("selftest-fast-1", &s_pub).unwrap();
+    let hs_rep = engine.handle_frame("POST", &hs, "127.0.0.1", "ua").unwrap();
+    let mut cli =
+        LoopbackClient::complete_handshake("selftest-fast-1", &x, &a, &z, &hs_rep).unwrap();
+    let ua = "agent \"quoted\" \\ slash\tline";
+
+    let (q1, poll) = cli.build_message(serde_json::json!({ "m": "p" })).unwrap();
+    let rep1 = engine.handle_frame("POST", &poll, "127.0.0.1", ua).unwrap();
+    let val1 = cli.open_reply(q1, &rep1).unwrap();
+    assert_eq!(val1["q"], 1);
+    assert_eq!(val1["t"].as_array().unwrap().len(), 0);
+    assert!(val1["now"].as_f64().is_some());
+
+    let (q2, bye) = cli
+        .build_message(serde_json::json!({ "m": "bye" }))
+        .unwrap();
+    let rep2 = engine.handle_frame("POST", &bye, "127.0.0.1", ua).unwrap();
+    let val2 = cli.open_reply(q2, &rep2).unwrap();
+    assert_eq!(val2["q"], 2);
+
+    let events = store.read_jsonl_tail("timeline.jsonl", 2).unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["ev"], "poll");
+    assert_eq!(events[0]["authed"], true);
+    assert_eq!(events[0]["canary"], "selftest-fast-1");
+    assert_eq!(events[0]["src"], "127.0.0.1");
+    assert_eq!(events[0]["ua"], ua);
+    assert_eq!(events[0]["q"], 1);
+    assert!(events[0]["t"].as_f64().is_some());
+    assert!(events[0]["iso"].as_str().unwrap().ends_with('Z'));
+    assert_eq!(events[1]["ev"], "bye");
+    assert_eq!(events[1]["q"], 2);
+    assert_eq!(events[1]["ua"], ua);
+}
