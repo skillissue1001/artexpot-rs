@@ -84,8 +84,8 @@ Maximum file size: `MAX_CONFIG_BYTES = 262144` (256 KiB). Reference template: `d
 | `webhook_url` | `string \| null` | `null` | Required when `sink_kind = "webhook"`; must start with `http://` or `https://` with a non-empty authority and no whitespace or ASCII control bytes (including CR/LF) |
 | `webhook_secret_file` | `string \| null` | `null` | `0o600` non-symlink file for webhook signing |
 | `webhook_secret` | `string \| null` | `null` | Inline secret fallback (skipped during serialization; redacted in `Debug`) |
-| `webhook_timeout_ms` | `u64` | `500` | `100..=5000` milliseconds when `sink_kind = "webhook"` |
-| `webhook_max_writes_per_min` | `u32` | `30` | `2..=600` remote sink writes per minute when `sink_kind = "webhook"`. The last write of each minute is kept for `pause`, so pausing always clears remote blocks; block, unblock and expiry writes use the rest. Blocking an already-blocked source spends no write. |
+| `webhook_timeout_ms` | `u64` | `500` | `100..=5000` milliseconds when `sink_kind = "webhook"`. Shield also bounds every remote sink call at 10 s and sends remote writes one at a time. |
+| `webhook_max_writes_per_min` | `u32` | `30` | `2..=600` remote sink writes per minute when `sink_kind = "webhook"`. The last write of each minute is kept for `pause`, so pausing always clears remote blocks; block, unblock and expiry writes use the rest. Blocking an already-blocked source spends no write. `pause` stops local blocking at once, then sends its remote delete batch after any remote call already in progress. A block write that failed or timed out may still land later, so its source stays queued for deletion until a delete succeeds at least 120 s after that write. |
 
 ## `policy.json` Schema
 

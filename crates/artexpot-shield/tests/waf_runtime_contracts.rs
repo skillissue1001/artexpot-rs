@@ -2,7 +2,7 @@ use artexpot_shield::config::{ConfigManager, ShieldConfig, ShieldMode};
 use artexpot_shield::engine::ShieldEngine;
 use artexpot_shield::http::{edge_router, router};
 use artexpot_shield::sink::{
-    BlockCoordinator, LocalBlockSink, SinkError, SinkFuture, WafBlockSink,
+    BlockCoordinator, LocalBlockSink, SinkError, SinkFuture, WAF_SETTLE_SECS, WafBlockSink,
 };
 use artexpot_shield::store::{DecoySessionStore, now_secs};
 use axum::body::{Body, to_bytes};
@@ -802,4 +802,243 @@ async fn hung_remote_sink_times_out_and_keeps_pause_pending() {
     };
 
     tokio::join!(hung_delete, hung_upsert);
+}
+
+#[derive(Debug, Default)]
+struct LateUpsert {
+    entries: Arc<Mutex<BTreeSet<String>>>,
+    accepted: Arc<tokio::sync::Notify>,
+    apply_late: Arc<tokio::sync::Notify>,
+    applied: Arc<tokio::sync::Notify>,
+    deleted: Mutex<usize>,
+}
+
+impl WafBlockSink for LateUpsert {
+    fn name(&self) -> &'static str {
+        "late-upsert"
+    }
+    fn upsert_block<'a>(&'a self, s: &'a str, _: u64) -> SinkFuture<'a, Result<(), SinkError>> {
+        Box::pin(async move {
+            let s = s.to_owned();
+            let (entries, apply, applied) = (
+                self.entries.clone(),
+                self.apply_late.clone(),
+                self.applied.clone(),
+            );
+            tokio::spawn(async move {
+                apply.notified().await;
+                entries.lock().unwrap().insert(s);
+                applied.notify_one();
+            });
+            self.accepted.notify_one();
+            std::future::pending().await
+        })
+    }
+    fn delete_blocks<'a>(&'a self, ss: &'a [String]) -> SinkFuture<'a, Result<(), SinkError>> {
+        Box::pin(async move {
+            let mut entries = self.entries.lock().unwrap();
+            for s in ss {
+                entries.remove(s);
+            }
+            *self.deleted.lock().unwrap() += 1;
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn timed_out_upsert_landing_after_cleanup_is_deleted_again_after_settle() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = Arc::new(LateUpsert::default());
+    let load = || {
+        Arc::new(BlockCoordinator::new(
+            dir.path(),
+            Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap()),
+            Some(remote.clone()),
+            3,
+        ))
+    };
+    let t0 = now_secs();
+    let c = load();
+    let upsert = {
+        let c = Arc::clone(&c);
+        tokio::spawn(async move { c.block_source("owned", 120).await.unwrap() })
+    };
+    remote.accepted.notified().await;
+    tokio::time::advance(std::time::Duration::from_secs(11)).await;
+    upsert.await.unwrap();
+    assert!(!c.waf_healthy());
+    assert_eq!(c.pending_deletes(), ["owned"]);
+    c.pause_shield().await.unwrap();
+    let cleared = c.recover_and_reconcile().await.unwrap();
+    assert_eq!(cleared, 1);
+    assert!(c.waf_healthy());
+    // Before settle elapses, a restart must still remember the key as pending.
+    drop(c);
+    let restored = load();
+    restored.set_paused_from_disk(true);
+    let pending_after_reload = restored.pending_deletes();
+    // A tick before settle still keeps the key pending for post-settle cleanup.
+    restored.reconcile_tick(t0 + 10).await.unwrap();
+    let pending_before_settle = restored.pending_deletes();
+    // The timed-out provider request finally applies after the earlier cleanup deletes.
+    remote.apply_late.notify_one();
+    remote.applied.notified().await;
+    assert_eq!(
+        remote
+            .entries
+            .lock()
+            .unwrap()
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>(),
+        ["owned"]
+    );
+    // A tick past the settle window deletes the late-applied rule and retires the pending key.
+    restored
+        .reconcile_tick(t0 + WAF_SETTLE_SECS + 1)
+        .await
+        .unwrap();
+    let external = remote.entries.lock().unwrap().clone();
+    let pending_after_settle = restored.pending_deletes();
+    drop(restored);
+    let final_pending = load().pending_deletes();
+    assert!(
+        external.is_empty(),
+        "late-applied timed-out upsert must be deleted after settle (pending_after_reload={pending_after_reload:?} pending_before_settle={pending_before_settle:?} pending_after_settle={pending_after_settle:?} external={external:?})"
+    );
+    assert_eq!(pending_after_reload, ["owned"]);
+    assert_eq!(pending_before_settle, ["owned"]);
+    assert!(pending_after_settle.is_empty());
+    assert!(final_pending.is_empty());
+}
+
+#[derive(Debug, Default)]
+struct SlowQueueSink {
+    remote: Remote,
+    upserts: Mutex<Vec<String>>,
+    delete_started: tokio::sync::Notify,
+}
+
+impl WafBlockSink for SlowQueueSink {
+    fn name(&self) -> &'static str {
+        "slow-queue"
+    }
+    fn upsert_block<'a>(&'a self, s: &'a str, e: u64) -> SinkFuture<'a, Result<(), SinkError>> {
+        Box::pin(async move {
+            self.upserts.lock().unwrap().push(s.to_owned());
+            self.remote.upsert_block(s, e).await
+        })
+    }
+    fn delete_blocks<'a>(&'a self, ss: &'a [String]) -> SinkFuture<'a, Result<(), SinkError>> {
+        Box::pin(async move {
+            self.delete_started.notify_one();
+            tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+            self.remote.delete_blocks(ss).await
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn pause_latches_before_queued_remote_commands() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = Arc::new(SlowQueueSink::default());
+    let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
+    let coord = Arc::new(BlockCoordinator::new(
+        dir.path(),
+        local,
+        Some(remote.clone()),
+        10,
+    ));
+    let cfg = ShieldConfig {
+        mode: ShieldMode::Enforce,
+        ..Default::default()
+    };
+    let store =
+        Arc::new(DecoySessionStore::load(dir.path(), cfg.max_sessions, cfg.rpm_budget).unwrap());
+    let engine = Arc::new(ShieldEngine::new(
+        Arc::new(ConfigManager::new(cfg).unwrap()),
+        store,
+        Arc::clone(&coord),
+        [0u8; 32],
+    ));
+    engine.set_mode(ShieldMode::Enforce).unwrap();
+
+    coord.block_source("203.0.113.77", 120).await.unwrap();
+    assert!(coord.check_source_fail_open("203.0.113.77"));
+    let headers = axum::http::HeaderMap::new();
+    let before = engine
+        .handle_request(
+            &axum::http::Method::GET,
+            "/.env",
+            &headers,
+            "203.0.113.77",
+            &[],
+        )
+        .await;
+    assert_eq!(before.status, StatusCode::FORBIDDEN);
+
+    // Queue three slow deletes ahead of pause, plus a queued upsert waiting behind them.
+    let a = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.unblock_source("203.0.113.1").await.unwrap() })
+    };
+    remote.delete_started.notified().await;
+    let b = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.unblock_source("203.0.113.2").await.unwrap() })
+    };
+    let d = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.unblock_source("203.0.113.3").await.unwrap() })
+    };
+    let queued_upsert = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.block_source("203.0.113.88", 120).await.unwrap() })
+    };
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    let started = tokio::time::Instant::now();
+    let pause = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.pause_shield().await.unwrap() })
+    };
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+
+    // Before the queued remote deletes drain (0 ns elapsed), pause is already latched and fail-open.
+    assert_eq!(started.elapsed(), std::time::Duration::ZERO);
+    assert!(!pause.is_finished());
+    assert!(
+        coord.is_paused(),
+        "pause_shield must latch paused=true before waiting on queued remote_io"
+    );
+    assert!(!coord.check_source_fail_open("203.0.113.77"));
+    let during = engine
+        .handle_request(
+            &axum::http::Method::GET,
+            "/.env",
+            &headers,
+            "203.0.113.77",
+            &[],
+        )
+        .await;
+    assert_eq!(during.status, StatusCode::NOT_FOUND);
+    assert_eq!(coord.block_source("203.0.113.89", 120).await.unwrap(), 0);
+
+    // Drain the queue; neither the queued upsert nor post-latch upsert reaches the provider.
+    a.await.unwrap();
+    b.await.unwrap();
+    d.await.unwrap();
+    assert_eq!(queued_upsert.await.unwrap(), 0);
+    let cleared = pause.await.unwrap();
+    assert_eq!(cleared, 1);
+    assert_eq!(
+        remote.upserts.lock().unwrap().as_slice(),
+        ["203.0.113.77"],
+        "queued upserts must abort after the pause latch and never reach the provider"
+    );
+    assert!(remote.remote.snapshot().is_empty());
 }
