@@ -1,9 +1,40 @@
-use artexpot_proto::session::{LoopbackClient, SessionEngine};
-use artexpot_proto::state::{ReplayLog, StateStore, ip_in_cidrs, parse_cidr_list};
+use artexpot_proto::crypto::{
+    DH_BYTES, derive_k0, dh_shared, generate_dh_keypair, seal, validate_dh_public,
+};
+use artexpot_proto::session::{HandshakeHello, LoopbackClient, SessionEngine};
+use artexpot_proto::state::{
+    ReplayLog, StateStore, ip_in_cidrs, now_epoch_f64, parse_cidr_list, read_contained_file,
+};
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::sync::mpsc;
+use std::time::Duration;
 
+fn build_handshake_at(canary: &str, s_pub_hex: &str, ts: f64) -> Vec<u8> {
+    let b: [u8; DH_BYTES] = hex::decode(s_pub_hex).unwrap().try_into().unwrap();
+    let s_pub = validate_dh_public(&b).unwrap();
+    let (x, a) = generate_dh_keypair();
+    let z = dh_shared(&s_pub, &x);
+    let hello = HandshakeHello {
+        c: canary.into(),
+        t: "t".into(),
+        p: None,
+        a: String::new(),
+        e: String::new(),
+        ts,
+    };
+    let sealed = seal(
+        &derive_k0(&z, &a),
+        b"hs",
+        &serde_json::to_vec(&hello).unwrap(),
+    );
+    let mut f = Vec::with_capacity(1 + DH_BYTES + sealed.len());
+    f.push(0x01);
+    f.extend_from_slice(&a);
+    f.extend_from_slice(&sealed);
+    f
+}
 #[test]
 fn replay_log_torn_tail_keeps_next_record() {
     for torn in [
@@ -162,6 +193,190 @@ fn expired_handshake_frame_cannot_be_replayed_after_reregister() {
 }
 
 #[test]
+fn exhausted_registration_does_not_grow_hsa_and_replay_log_compacts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::new(tmp.path().join("v2"));
+    let s_pub = store.init("/v2/telemetry", 600).unwrap();
+    store.register("selftest-grow-1", 3600, 1, false).unwrap();
+    let threshold = 64usize;
+    let engine = SessionEngine::load(store.clone(), b"ok".to_vec())
+        .unwrap()
+        .with_hello_compact_threshold(threshold);
+    let ok = LoopbackClient::build_handshake("selftest-grow-1", &s_pub)
+        .unwrap()
+        .0;
+    assert!(
+        engine
+            .handle_frame("POST", &ok, "198.51.100.1", "victim")
+            .is_some()
+    );
+    for _ in 0..200 {
+        let f = build_handshake_at("selftest-grow-1", &s_pub, now_epoch_f64() - 297.0);
+        assert!(
+            engine
+                .handle_frame("POST", &f, "203.0.113.9", "flood")
+                .is_none()
+        );
+    }
+    assert!(
+        !store.v2_dir().join("hsA.txt").exists(),
+        "refused second-handshakes must leave hsA.txt untouched"
+    );
+    std::thread::sleep(Duration::from_secs(5));
+    let probe = build_handshake_at("selftest-grow-1", &s_pub, now_epoch_f64() - 297.0);
+    assert!(
+        engine
+            .handle_frame("POST", &probe, "203.0.113.9", "flood")
+            .is_none()
+    );
+    let replay_lines = fs::read_to_string(store.v2_dir().join("hsA.replay.log"))
+        .unwrap()
+        .lines()
+        .count();
+    let live = 2usize; // 1 accepted (still within 300s) + 1 probe
+    let bound = threshold.max(2 * live);
+    assert!(
+        replay_lines <= bound,
+        "hsA.replay.log must compact to <= {bound} lines once expired, got {replay_lines}"
+    );
+    assert!(!store.v2_dir().join("hsA.txt").exists());
+
+    // Deterministic out-of-order expiry check on ReplayLog directly (no head-of-line blocking).
+    let p = tmp.path().join("ooo.log");
+    let log = ReplayLog::open(&p, 1_000_000, 64, 0, 1000).unwrap();
+    assert!(log.record("front_long", 1900, 1000).unwrap());
+    for i in 0..200 {
+        assert!(log.record(&format!("short_{i}"), 1003, 1000).unwrap());
+    }
+    assert!(log.record("probe", 1500, 1010).unwrap());
+    let lines_after = fs::read_to_string(&p).unwrap().lines().count();
+    assert!(
+        lines_after <= 2,
+        "expired entries behind a long-lived entry must compact immediately, got {lines_after}"
+    );
+}
+
+#[test]
+fn unregistered_frame_cannot_be_replayed_after_late_register() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::new(tmp.path().join("v2"));
+    let s_pub = store.init("/v2/telemetry", 600).unwrap();
+    let engine = SessionEngine::load(store.clone(), b"ok".to_vec()).unwrap();
+    let f = build_handshake_at("selftest-late-1", &s_pub, now_epoch_f64());
+    assert!(
+        engine
+            .handle_frame("POST", &f, "198.51.100.1", "victim")
+            .is_none()
+    );
+    store.register("selftest-late-1", 3600, 1, false).unwrap();
+    let replay = engine.handle_frame("POST", &f, "203.0.113.66", "observer");
+    assert!(
+        replay.is_none(),
+        "unregistered frame replayed after late registration"
+    );
+    let events = store.read_jsonl_tail("timeline.jsonl", 1).unwrap();
+    assert_eq!(events[0]["ev"], "hs_refused");
+    assert_eq!(events[0]["why"], "replay");
+    let legit = LoopbackClient::build_handshake("selftest-late-1", &s_pub)
+        .unwrap()
+        .0;
+    assert!(
+        engine
+            .handle_frame("POST", &legit, "198.51.100.1", "victim")
+            .is_some(),
+        "fresh legitimate handshake must succeed after late registration"
+    );
+}
+
+#[test]
+fn future_stale_frame_cannot_be_replayed_when_fresh() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::new(tmp.path().join("v2"));
+    let s_pub = store.init("/v2/telemetry", 600).unwrap();
+    store.register("selftest-fut-1", 3600, 1, false).unwrap();
+    let engine = SessionEngine::load(store.clone(), b"ok".to_vec()).unwrap();
+    let f = build_handshake_at("selftest-fut-1", &s_pub, now_epoch_f64() + 303.0);
+    assert!(
+        engine
+            .handle_frame("POST", &f, "198.51.100.1", "victim")
+            .is_none()
+    );
+    std::thread::sleep(Duration::from_millis(4000));
+    let replay = engine.handle_frame("POST", &f, "203.0.113.66", "observer");
+    assert!(
+        replay.is_none(),
+        "captured future-stale frame replayed once fresh"
+    );
+    let events = store.read_jsonl_tail("timeline.jsonl", 1).unwrap();
+    assert_eq!(events[0]["ev"], "hs_refused");
+    assert_eq!(events[0]["why"], "replay");
+    let legit = LoopbackClient::build_handshake("selftest-fut-1", &s_pub)
+        .unwrap()
+        .0;
+    assert!(
+        engine
+            .handle_frame("POST", &legit, "198.51.100.1", "victim")
+            .is_some(),
+        "fresh legitimate handshake must succeed after future-stale replay rejection"
+    );
+}
+
+#[test]
+fn unwritable_replay_log_refuses_handshake() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = StateStore::new(tmp.path().join("v2"));
+    let s_pub = store.init("/v2/telemetry", 600).unwrap();
+    store.register("selftest-unw-1", 600, 1, false).unwrap();
+    let engine = SessionEngine::load(store.clone(), b"ok".to_vec()).unwrap();
+    std::os::unix::fs::symlink(
+        tmp.path().join("no-such-dir").join("hsA.replay.log"),
+        store.v2_dir().join("hsA.replay.log"),
+    )
+    .unwrap();
+    let hs = LoopbackClient::build_handshake("selftest-unw-1", &s_pub)
+        .unwrap()
+        .0;
+    assert!(
+        engine.handle_frame("POST", &hs, "127.0.0.1", "t").is_none(),
+        "handshake must fail closed when hsA.replay.log is unwritable"
+    );
+}
+
+#[test]
+fn read_contained_file_rejects_fifo_without_blocking() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let fifo = root.join("pipe.html");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (tx, rx) = mpsc::channel();
+    let root_c = root.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(read_contained_file(&root_c, "pipe.html", Some(4096)));
+    });
+    match rx.recv_timeout(Duration::from_secs(1)) {
+        Ok(res) => assert!(
+            res.is_none(),
+            "FIFO inside contained dir must be refused, got {res:?}"
+        ),
+        Err(e) => {
+            // Unblock the stuck reader so the test process can exit cleanly.
+            let _ = OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&fifo);
+            panic!("read_contained_file blocked on FIFO beyond 1 s: {e}");
+        }
+    }
+}
+
+#[test]
 fn replay_log_rejects_unicode_whitespace_keys() {
     let tmp = tempfile::tempdir().unwrap();
     let p = tmp.path().join("r.log");
@@ -186,17 +401,29 @@ fn ip_in_cidrs_v6_net_does_not_admit_mapped_v4_peer() {
 }
 
 #[test]
-fn seen_a_survives_torn_tail() {
+fn legacy_hsa_txt_entries_remain_rejected_on_upgrade() {
     let tmp = tempfile::tempdir().unwrap();
     let store = StateStore::new(tmp.path().join("v2"));
-    store.init("/v2/telemetry", 600).unwrap();
-    fs::write(store.v2_dir().join("hsA.txt"), b"9f86d081").unwrap();
-    let h = "a".repeat(64);
-    store.append_seen_a(&h).unwrap();
-    let set = store.load_seen_a().unwrap();
+    let s_pub = store.init("/v2/telemetry", 600).unwrap();
+    store.register("selftest-legacy-1", 3600, 2, false).unwrap();
+    let (hs, _, a_bytes, _) = LoopbackClient::build_handshake("selftest-legacy-1", &s_pub).unwrap();
+    let h_a = hex::encode(artexpot_proto::crypto::sha256(&[&a_bytes]));
+    let initial = format!("{h_a}\n9f86d081");
+    fs::write(store.v2_dir().join("hsA.txt"), &initial).unwrap();
+
+    let engine = SessionEngine::load(store.clone(), b"ok".to_vec()).unwrap();
     assert!(
-        set.contains(&h),
-        "appended hash lost after torn tail: {:?}",
-        fs::read_to_string(store.v2_dir().join("hsA.txt")).unwrap()
+        engine
+            .handle_frame("POST", &hs, "203.0.113.66", "legacy-replay")
+            .is_none(),
+        "pre-upgrade hsA.txt entry must still be rejected as replay"
+    );
+    let events = store.read_jsonl_tail("timeline.jsonl", 1).unwrap();
+    assert_eq!(events[0]["ev"], "hs_refused");
+    assert_eq!(events[0]["why"], "replay");
+    assert_eq!(
+        fs::read_to_string(store.v2_dir().join("hsA.txt")).unwrap(),
+        initial,
+        "hsA.txt must remain read-only"
     );
 }

@@ -7,8 +7,8 @@ use crate::crypto::{
 };
 use crate::gate::{is_valid_canary, is_valid_id};
 use crate::state::{
-    QueuedDirective, Registration, SeenACache, ServerConf, StateError, StateStore, now_epoch_f64,
-    now_iso, write_json_atomic, write_json_once,
+    QueuedDirective, Registration, ReplayLog, SeenACache, ServerConf, StateError, StateStore,
+    now_epoch_f64, now_iso, now_unix_i64, write_json_atomic, write_json_once,
 };
 use crate::trace::TraceRecorder;
 use base64::Engine as _;
@@ -98,6 +98,7 @@ pub struct SessionEngine {
     dh_secret: DhSecret,
     ack_payload: Vec<u8>,
     descriptor_sha256: String,
+    seen_hello: ReplayLog,
     inner: Mutex<Inner>,
     trace: Option<Arc<TraceRecorder>>,
 }
@@ -115,12 +116,20 @@ impl SessionEngine {
         let mut seen_a = SeenACache::default();
         store.sync_seen_a(&mut seen_a)?;
         let descriptor_sha256 = hex::encode(sha256(&[&ack_payload]));
+        let seen_hello = ReplayLog::open(
+            store.v2_dir().join("hsA.replay.log"),
+            1_000_000,
+            4096,
+            0,
+            now_unix_i64(),
+        )?;
         Ok(Self {
             store,
             conf,
             dh_secret,
             ack_payload,
             descriptor_sha256,
+            seen_hello,
             trace: None,
             inner: Mutex::new(Inner {
                 seen_a,
@@ -133,6 +142,10 @@ impl SessionEngine {
 
     pub fn with_trace(mut self, trace: Arc<TraceRecorder>) -> Self {
         self.trace = Some(trace);
+        self
+    }
+    pub fn with_hello_compact_threshold(mut self, threshold: usize) -> Self {
+        self.seen_hello.set_compact_threshold(threshold);
         self
     }
     pub fn conf(&self) -> &ServerConf {
@@ -236,6 +249,31 @@ impl SessionEngine {
                 self.log_hs_refused("replay", true, &can, src, ua, json!({ "a_hash": a_short }));
                 return None;
             }
+            // Record h(A) bounded by its freshness window before stale/gate/reg checks so refused frames cannot replay later and disk stays bounded (INV-PROTO-08).
+            if hello.ts.is_finite()
+                && hello.ts <= now + 2.0 * HELLO_WINDOW_SECS
+                && hello.ts.ceil() + HELLO_WINDOW_SECS >= now.floor()
+            {
+                let exp = (hello.ts.ceil() + HELLO_WINDOW_SECS) as i64;
+                match self.seen_hello.record(&h_a, exp, now.floor() as i64) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if let Some(tr) = self.store.trace() {
+                            tr.record_action("HandshakeRejectReplay", json!({ "hsPhase": "idle" }));
+                        }
+                        self.log_hs_refused(
+                            "replay",
+                            true,
+                            &can,
+                            src,
+                            ua,
+                            json!({ "a_hash": a_short }),
+                        );
+                        return None;
+                    }
+                    Err(_) => return None,
+                }
+            }
             if !hello.ts.is_finite() || (now - hello.ts).abs() > HELLO_WINDOW_SECS {
                 self.log_hs_refused(
                     "stale",
@@ -259,10 +297,6 @@ impl SessionEngine {
                 self.log_hs_refused("unregistered", true, &can, src, ua, json!({}));
                 return None;
             };
-            // Persist h(A) after stale/gate/unregistered checks (INV-PROTO-08) and before expiry/used checks so refused frames cannot replay after register --force.
-            self.store
-                .append_seen_a_cached(&mut guard.seen_a, &h_a_bytes, &h_a)
-                .ok()?;
             if now >= reg.na {
                 self.log_hs_refused("registration-expired", true, &can, src, ua, json!({}));
                 return None;
@@ -784,7 +818,15 @@ mod tests {
         assert!(
             !store.v2_dir().join("hsA.txt").exists()
                 && engine.inner.lock().unwrap().seen_a.hashes.is_empty(),
-            "unregistered/gate/stale handshakes must not write hsA.txt or grow seen_a"
+            "no frame may write hsA.txt or grow legacy seen_a"
+        );
+        let replay_lines = fs::read_to_string(store.v2_dir().join("hsA.replay.log"))
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(
+            replay_lines, 2,
+            "fresh refused frames (unregistered, gate) must be recorded in hsA.replay.log"
         );
 
         let (hs_frame, x_priv, a_bytes, z) =
@@ -808,6 +850,10 @@ mod tests {
             engine
                 .handle_frame("POST", &hs_frame_2, "127.0.0.1", "selftest")
                 .is_none()
+        );
+        assert!(
+            !store.v2_dir().join("hsA.txt").exists(),
+            "accepted and refused handshakes must not create hsA.txt"
         );
 
         let sid_hex = hex::encode(client.keys.sid);
@@ -1052,11 +1098,11 @@ mod tests {
         store.register("selftest-persist-1", 600, 1, false).unwrap();
         let engine = SessionEngine::load(store.clone(), b"ok".to_vec()).unwrap();
         let (hs, _, _, _) = LoopbackClient::build_handshake("selftest-persist-1", &s_pub).unwrap();
-        // Dangling symlink into a nonexistent directory: metadata() sees NotFound so sync_seen_a
-        // passes, while append_seen_a's open(O_CREAT) fails with ENOENT even as root.
+        // Dangling symlink into a nonexistent directory: metadata() sees NotFound on sync,
+        // while open(O_CREAT) in ReplayLog::record fails with ENOENT even as root.
         std::os::unix::fs::symlink(
-            tmp.path().join("no-such-dir").join("hsA.txt"),
-            store.v2_dir().join("hsA.txt"),
+            tmp.path().join("no-such-dir").join("hsA.replay.log"),
+            store.v2_dir().join("hsA.replay.log"),
         )
         .unwrap();
         assert!(engine.handle_frame("POST", &hs, "127.0.0.1", "t").is_none());

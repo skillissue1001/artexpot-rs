@@ -7,7 +7,8 @@ use ipnet::IpNet;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    cmp::Reverse,
+    collections::{BinaryHeap, HashMap, HashSet},
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -254,7 +255,7 @@ pub fn read_contained_file(root: &Path, rel: &str, max_bytes: Option<u64>) -> Op
     }
     let mut f = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&cur)
         .ok()?;
     let meta = f.metadata().ok()?;
@@ -478,15 +479,6 @@ impl FileCursor {
         *self = Self::default();
     }
 }
-fn file_needs_leading_newline(f: &mut File) -> io::Result<bool> {
-    if f.seek(SeekFrom::End(0))? == 0 {
-        return Ok(false);
-    }
-    f.seek(SeekFrom::End(-1))?;
-    let mut last = [0u8; 1];
-    f.read_exact(&mut last)?;
-    Ok(last[0] != b'\n')
-}
 fn read_incremental_lines(
     path: &Path,
     cur: &mut FileCursor,
@@ -554,7 +546,7 @@ pub struct ReplayLog {
 #[derive(Default)]
 struct ReplayInner {
     entries: HashMap<Box<str>, i64>,
-    order: VecDeque<(i64, Box<str>)>,
+    order: BinaryHeap<Reverse<(i64, Box<str>)>>,
     disk_lines: usize,
     cur: FileCursor,
     append_file: Option<File>,
@@ -569,7 +561,7 @@ fn parse_replay_line(line: &str) -> Option<(&str, i64)> {
 }
 fn insert_active_entry(
     entries: &mut HashMap<Box<str>, i64>,
-    order: &mut VecDeque<(i64, Box<str>)>,
+    order: &mut BinaryHeap<Reverse<(i64, Box<str>)>>,
     key: &str,
     exp: i64,
     now: i64,
@@ -580,9 +572,9 @@ fn insert_active_entry(
     }
     let k: Box<str> = key.into();
     entries.insert(k.clone(), exp);
-    order.push_back((exp, k));
+    order.push(Reverse((exp, k)));
     while entries.len() > max_entries {
-        let Some((e, k)) = order.pop_front() else {
+        let Some(Reverse((e, k))) = order.pop() else {
             break;
         };
         if entries.get(&k) == Some(&e) {
@@ -606,7 +598,7 @@ impl ReplayInner {
         self.order.clear();
         let mut buf = String::with_capacity(self.entries.len() * 48);
         for (k, &exp) in &self.entries {
-            self.order.push_back((exp, k.clone()));
+            self.order.push(Reverse((exp, k.clone())));
             buf.push_str(&format!("{k} {}\n", exp.saturating_sub(offset)));
         }
         write_bytes_atomic(path, buf.as_bytes(), 0o600)?;
@@ -690,8 +682,8 @@ impl ReplayLog {
             return Err(io_err(ErrorKind::InvalidInput, "invalid replay key"));
         }
         self.with_locked(now, |g| {
-            while g.order.front().is_some_and(|(e, _)| *e < now) {
-                if let Some((e, k)) = g.order.pop_front()
+            while g.order.peek().is_some_and(|Reverse((e, _))| *e < now) {
+                if let Some(Reverse((e, k))) = g.order.pop()
                     && g.entries.get(&k) == Some(&e)
                 {
                     g.entries.remove(&k);
@@ -988,34 +980,6 @@ impl StateStore {
         let mut c = SeenACache::default();
         self.sync_seen_a(&mut c)?;
         Ok(c.hashes.into_iter().map(hex::encode).collect())
-    }
-    pub fn append_seen_a(&self, hash_hex: &str) -> Result<(), StateError> {
-        let mut f = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .append(true)
-            .mode(0o600)
-            .open(self.v2_dir.join("hsA.txt"))?;
-        let prefix = if file_needs_leading_newline(&mut f)? {
-            "\n"
-        } else {
-            ""
-        };
-        f.write_all(format!("{prefix}{hash_hex}\n").as_bytes())?;
-        Ok(f.sync_data()?)
-    }
-    pub fn append_seen_a_cached(
-        &self,
-        cache: &mut SeenACache,
-        digest: &[u8; 32],
-        hash_hex: &str,
-    ) -> Result<(), StateError> {
-        self.append_seen_a(hash_hex)?;
-        if let Ok(cur) = FileCursor::open_at_eof(&self.v2_dir.join("hsA.txt"), false) {
-            cache.cur = cur;
-        }
-        cache.hashes.insert(*digest);
-        Ok(())
     }
     pub fn register(
         &self,
