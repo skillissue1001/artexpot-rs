@@ -579,13 +579,13 @@ impl CoordinatorState {
             .and_modify(|existing| *existing = (*existing).max(deadline))
             .or_insert(deadline);
     }
-    fn retire_deleted(&mut self, keys: &[String], now: u64) {
+    fn retire_deleted(&mut self, keys: &[String], sent_at: u64) {
         for s in keys {
             self.remote_blocks.remove(s);
             if self
                 .settle
                 .get(s)
-                .is_some_and(|&not_before| now < not_before)
+                .is_some_and(|&not_before| sent_at < not_before)
             {
                 self.pending_deletes.insert(s.clone());
             } else {
@@ -976,6 +976,7 @@ impl BlockCoordinator {
                 (pending_keys, was_healthy)
             }
         };
+        let sent_at = now_secs();
         if !keys.is_empty() && !self.call_remote_delete(&keys).await {
             {
                 let mut g = self.lock();
@@ -984,11 +985,10 @@ impl BlockCoordinator {
             self.persist_state()?;
             return Ok(0);
         }
-        let finish_now = now_secs();
         let (api_writes, pending_after) = {
             let mut g = self.lock();
             g.waf_healthy = true;
-            g.retire_deleted(&keys, finish_now);
+            g.retire_deleted(&keys, sent_at);
             (g.api_writes, g.pending_deletes.clone())
         };
         self.persist_state()?;
@@ -1006,7 +1006,7 @@ impl BlockCoordinator {
         &self,
         keys: &[String],
         can_write: bool,
-        now: u64,
+        sent_at: u64,
     ) -> Result<(BTreeSet<String>, u64, u32), SinkError> {
         let ok = if can_write {
             self.call_remote_delete(keys).await
@@ -1016,7 +1016,7 @@ impl BlockCoordinator {
         let res = {
             let mut g = self.lock();
             if ok {
-                g.retire_deleted(keys, now);
+                g.retire_deleted(keys, sent_at);
             } else if !keys.is_empty() {
                 if can_write {
                     g.waf_healthy = false;
@@ -1099,8 +1099,9 @@ impl BlockCoordinator {
             let can = !keys.is_empty() && g.try_reserve_delete_write(now, &keys, paused);
             (keys, can)
         };
+        let sent_at = now_secs();
         let (pending_copy, _, api_writes) =
-            self.apply_remote_deletes(&keys, can_write, now).await?;
+            self.apply_remote_deletes(&keys, can_write, sent_at).await?;
         if let Some(tr) = &self.trace {
             let pending: Vec<&String> = pending_copy.iter().collect();
             tr.record_action(
@@ -1151,6 +1152,7 @@ impl BlockCoordinator {
             self.persist_state()?;
             return Ok(removed > 0);
         }
+        let sent_at = now_secs();
         if !self.call_remote_delete(&sources).await {
             {
                 let mut g = self.lock();
@@ -1162,7 +1164,7 @@ impl BlockCoordinator {
         }
         {
             let mut g = self.lock();
-            g.retire_deleted(&sources, now_secs());
+            g.retire_deleted(&sources, sent_at);
         }
         self.persist_state()?;
         Ok(removed > 0)

@@ -2,7 +2,8 @@ use artexpot_shield::config::{ConfigManager, ShieldConfig, ShieldMode};
 use artexpot_shield::engine::ShieldEngine;
 use artexpot_shield::http::{edge_router, router};
 use artexpot_shield::sink::{
-    BlockCoordinator, LocalBlockSink, SinkError, SinkFuture, WAF_SETTLE_SECS, WafBlockSink,
+    BlockCoordinator, LocalBlockSink, PersistedBlocks, SinkError, SinkFuture, WAF_SETTLE_SECS,
+    WafBlockSink,
 };
 use artexpot_shield::store::{DecoySessionStore, now_secs};
 use axum::body::{Body, to_bytes};
@@ -1041,4 +1042,134 @@ async fn pause_latches_before_queued_remote_commands() {
         "queued upserts must abort after the pause latch and never reach the provider"
     );
     assert!(remote.remote.snapshot().is_empty());
+}
+
+#[derive(Debug, Default)]
+struct HoldAck {
+    entries: Mutex<BTreeSet<String>>,
+    deleted: tokio::sync::Notify,
+    ack: tokio::sync::Notify,
+    hold: AtomicBool,
+}
+
+impl WafBlockSink for HoldAck {
+    fn name(&self) -> &'static str {
+        "hold-ack"
+    }
+    fn upsert_block<'a>(&'a self, s: &'a str, _: u64) -> SinkFuture<'a, Result<(), SinkError>> {
+        Box::pin(async move {
+            self.entries.lock().unwrap().insert(s.to_owned());
+            Ok(())
+        })
+    }
+    fn delete_blocks<'a>(&'a self, keys: &'a [String]) -> SinkFuture<'a, Result<(), SinkError>> {
+        Box::pin(async move {
+            {
+                let mut entries = self.entries.lock().unwrap();
+                for key in keys {
+                    entries.remove(key);
+                }
+            }
+            if self.hold.swap(false, Ordering::SeqCst) {
+                self.deleted.notify_one();
+                self.ack.notified().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn delete_sent_before_settle_never_retires_a_late_applied_write() {
+    let s = "owned".to_string();
+    let deadline = now_secs() + 2;
+
+    let setup = || {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(HoldAck::default());
+        remote.hold.store(true, Ordering::SeqCst);
+        let mut disk = PersistedBlocks::default();
+        disk.pending_deletes.insert(s.clone());
+        disk.settle.insert(s.clone(), deadline);
+        let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
+        std::fs::write(local.blocks_path(), serde_json::to_vec(&disk).unwrap()).unwrap();
+        let coord = Arc::new(BlockCoordinator::new(
+            dir.path(),
+            local,
+            Some(remote.clone()),
+            5,
+        ));
+        (dir, remote, coord)
+    };
+
+    let (_dir_rec, remote_rec, coord_rec) = setup();
+    let (_dir_unb, remote_unb, coord_unb) = setup();
+
+    let rec_task = {
+        let c = Arc::clone(&coord_rec);
+        tokio::spawn(async move { c.recover_and_reconcile().await.unwrap() })
+    };
+    let unb_task = {
+        let c = Arc::clone(&coord_unb);
+        let k = s.clone();
+        tokio::spawn(async move { c.unblock_source(&k).await.unwrap() })
+    };
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        remote_rec.deleted.notified(),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        remote_unb.deleted.notified(),
+    )
+    .await
+    .unwrap();
+
+    // Provider applies the old timed-out upsert after delete applied, before the settle deadline.
+    remote_rec.entries.lock().unwrap().insert(s.clone());
+    remote_unb.entries.lock().unwrap().insert(s.clone());
+    assert!(
+        now_secs() < deadline,
+        "setup must apply late upsert before settle deadline"
+    );
+
+    // Advance wall clock past the settle deadline while virtual time stays paused so
+    // the in-flight delete ACK arrives at/after settle without hitting the 10s I/O timeout.
+    while now_secs() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    remote_rec.ack.notify_one();
+    remote_unb.ack.notify_one();
+
+    assert_eq!(rec_task.await.unwrap(), 1);
+    let _ = unb_task.await.unwrap();
+
+    for (label, coord, remote) in [
+        ("recover_and_reconcile", &coord_rec, &remote_rec),
+        ("unblock_source", &coord_unb, &remote_unb),
+    ] {
+        let pending = coord.pending_deletes();
+        let on_disk: PersistedBlocks =
+            serde_json::from_slice(&std::fs::read(coord.local().blocks_path()).unwrap()).unwrap();
+        let external = remote.entries.lock().unwrap().clone();
+        assert_eq!(
+            pending,
+            std::slice::from_ref(&s),
+            "{label}: a delete sent before settle must not retire uncertainty even if ACK crosses settle (disk_settle={:?} external={external:?})",
+            on_disk.settle
+        );
+        assert_eq!(on_disk.settle.get(&s), Some(&deadline));
+        assert!(external.contains(&s));
+
+        // A subsequent delete sent at/after settle removes the late-applied rule and retires it.
+        coord.reconcile_tick(deadline).await.unwrap();
+        let after_disk: PersistedBlocks =
+            serde_json::from_slice(&std::fs::read(coord.local().blocks_path()).unwrap()).unwrap();
+        assert!(remote.entries.lock().unwrap().is_empty());
+        assert!(coord.pending_deletes().is_empty());
+        assert!(after_disk.settle.is_empty());
+    }
 }
