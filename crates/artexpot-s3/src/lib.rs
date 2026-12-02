@@ -67,11 +67,12 @@ struct BucketCacheEntry {
     files: Arc<Vec<BucketFile>>,
 }
 type RootBucketsEntry = (EntryStamp, Arc<Vec<String>>);
+type EtagCacheEntry = (EntryStamp, [u8; 16]);
 static BUCKET_CACHE: LazyLock<Mutex<HashMap<PathBuf, BucketCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 static ROOT_BUCKETS_CACHE: LazyLock<Mutex<HashMap<PathBuf, RootBucketsEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
-static ETAG_CACHE: LazyLock<Mutex<HashMap<PathBuf, (EntryStamp, String)>>> =
+static ETAG_CACHE: LazyLock<Mutex<HashMap<PathBuf, EtagCacheEntry>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -150,20 +151,19 @@ fn cache_insert<V>(map: &mut HashMap<PathBuf, V>, key: &Path, val: V) {
     map.insert(key.to_path_buf(), val);
 }
 
-fn etag_cache_get(path: &Path, stamp: EntryStamp) -> Option<String> {
-    ETAG_CACHE.lock().ok().and_then(|c| {
-        c.get(path)
-            .filter(|(st, _)| *st == stamp)
-            .map(|(_, e)| e.clone())
-    })
+fn etag_cache_get(path: &Path, stamp: EntryStamp) -> Option<[u8; 16]> {
+    ETAG_CACHE
+        .lock()
+        .ok()
+        .and_then(|c| c.get(path).filter(|(st, _)| *st == stamp).map(|(_, e)| *e))
 }
 
-fn etag_cache_put(path: &Path, stamp: EntryStamp, etag: String) {
+fn etag_cache_put(path: &Path, stamp: EntryStamp, digest: [u8; 16]) {
     if let Ok(mut c) = ETAG_CACHE.lock() {
         if c.len() >= ETAG_CACHE_MAX_ENTRIES && !c.contains_key(path) {
             c.clear();
         }
-        c.insert(path.to_path_buf(), (stamp, etag));
+        c.insert(path.to_path_buf(), (stamp, digest));
     }
 }
 
@@ -192,7 +192,7 @@ fn open_contained_file(canon_root: &Path, rel: &str) -> Option<(fs::File, fs::Me
     }
     let file = OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(&cur)
         .ok()?;
     let meta = file.metadata().ok()?;
@@ -201,7 +201,7 @@ fn open_contained_file(canon_root: &Path, rel: &str) -> Option<(fs::File, fs::Me
         .then_some((file, meta, canon_file))
 }
 
-fn stream_md5_and_size(mut reader: impl Read) -> io::Result<(String, u64)> {
+fn stream_md5_and_size(mut reader: impl Read) -> io::Result<([u8; 16], u64)> {
     let mut hasher = Md5::new();
     let mut buf = vec![0u8; STREAM_CHUNK_BYTES];
     let mut total = 0u64;
@@ -213,24 +213,24 @@ fn stream_md5_and_size(mut reader: impl Read) -> io::Result<(String, u64)> {
         hasher.update(&buf[..n]);
         total += n as u64;
     }
-    Ok((hex::encode(hasher.finalize()), total))
+    Ok((hasher.finalize().into(), total))
 }
 
 fn hash_opened_file(
     canon_path: &Path,
     file: &mut fs::File,
     meta_before: &fs::Metadata,
-) -> Option<(EntryStamp, u64, String, bool)> {
+) -> Option<(EntryStamp, u64, [u8; 16], bool)> {
     let stamp_before = stamp_from_meta(meta_before);
-    if let Some(etag) = etag_cache_get(canon_path, stamp_before) {
-        return Some((stamp_before, stamp_before.len, etag, false));
+    if let Some(digest) = etag_cache_get(canon_path, stamp_before) {
+        return Some((stamp_before, stamp_before.len, digest, false));
     }
-    let (etag, bytes_read) = stream_md5_and_size(&mut *file).ok()?;
+    let (digest, bytes_read) = stream_md5_and_size(&mut *file).ok()?;
     let stamp_after = file.metadata().ok().map(|m| stamp_from_meta(&m))?;
     if stamp_after == stamp_before && bytes_read == stamp_after.len {
-        etag_cache_put(canon_path, stamp_after, etag.clone());
+        etag_cache_put(canon_path, stamp_after, digest);
     }
-    Some((stamp_after, bytes_read, etag, true))
+    Some((stamp_after, bytes_read, digest, true))
 }
 
 fn discover_decoy_buckets(canon_root: &Path) -> Arc<Vec<String>> {
@@ -266,23 +266,23 @@ fn discover_decoy_buckets(canon_root: &Path) -> Arc<Vec<String>> {
 
 fn bucket_file_entry(canon_base: &Path, rel: String, canon_path: PathBuf) -> Option<BucketFile> {
     let lstat = file_lstat_stamp(&canon_path)?;
-    if let Some(etag) = etag_cache_get(&canon_path, lstat) {
+    if let Some(digest) = etag_cache_get(&canon_path, lstat) {
         return Some(BucketFile {
             rel,
             path: canon_path,
             stamp: lstat,
             size: lstat.len,
-            etag,
+            etag: hex::encode(digest),
         });
     }
     let (mut file, meta, opened_canon) = open_contained_file(canon_base, &rel)?;
-    let (stamp, size, etag, _) = hash_opened_file(&opened_canon, &mut file, &meta)?;
+    let (stamp, size, digest, _) = hash_opened_file(&opened_canon, &mut file, &meta)?;
     Some(BucketFile {
         rel,
         path: opened_canon,
         stamp,
         size,
-        etag,
+        etag: hex::encode(digest),
     })
 }
 
@@ -621,7 +621,13 @@ fn list_objects_reply(
 }
 enum S3Body {
     Bytes(Vec<u8>),
-    File { file: fs::File, len: u64 },
+    File {
+        file: fs::File,
+        stat_file: fs::File,
+        len: u64,
+        expected_stamp: EntryStamp,
+        expected_md5: [u8; 16],
+    },
 }
 
 struct PreparedReply {
@@ -652,7 +658,7 @@ impl PreparedReply {
     fn into_s3_reply(self) -> S3Reply {
         let body = match self.body {
             S3Body::Bytes(b) => b,
-            S3Body::File { file, len } => {
+            S3Body::File { file, len, .. } => {
                 let mut buf = Vec::with_capacity(len.min(INLINE_READ_LIMIT) as usize);
                 let _ = file.take(len).read_to_end(&mut buf);
                 buf
@@ -668,16 +674,38 @@ impl PreparedReply {
     }
 }
 
+fn verify_fd_stamp(stat_file: &fs::File, expected: EntryStamp) -> io::Result<()> {
+    let cur = stat_file.metadata().map(|m| stamp_from_meta(&m))?;
+    if cur != expected {
+        return Err(io::Error::other("object modified during stream"));
+    }
+    Ok(())
+}
+
 struct FileChunkStream {
     file: tokio::fs::File,
+    stat_file: fs::File,
+    expected_stamp: EntryStamp,
+    expected_md5: [u8; 16],
+    hasher: Md5,
     remaining: u64,
     buf: Vec<u8>,
 }
 
 impl FileChunkStream {
-    fn new(file: tokio::fs::File, len: u64) -> Self {
+    fn new(
+        file: tokio::fs::File,
+        stat_file: fs::File,
+        len: u64,
+        expected_stamp: EntryStamp,
+        expected_md5: [u8; 16],
+    ) -> Self {
         Self {
             file,
+            stat_file,
+            expected_stamp,
+            expected_md5,
+            hasher: Md5::new(),
             remaining: len,
             buf: vec![0u8; STREAM_CHUNK_BYTES],
         }
@@ -694,6 +722,10 @@ impl Stream for FileChunkStream {
         let to_read = self.remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
         let Self {
             file,
+            stat_file,
+            expected_stamp,
+            expected_md5,
+            hasher,
             remaining,
             buf,
         } = &mut *self;
@@ -708,12 +740,33 @@ impl Stream for FileChunkStream {
                 let filled = read_buf.filled();
                 if filled.is_empty() {
                     *remaining = 0;
+                    if let Err(e) = verify_fd_stamp(stat_file, *expected_stamp) {
+                        return Poll::Ready(Some(Err(e)));
+                    }
                     return Poll::Ready(Some(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "object truncated during stream",
                     ))));
                 }
+                if filled.len() < to_read
+                    && let Err(e) = verify_fd_stamp(stat_file, *expected_stamp)
+                {
+                    *remaining = 0;
+                    return Poll::Ready(Some(Err(e)));
+                }
+                hasher.update(filled);
                 *remaining -= filled.len() as u64;
+                if *remaining == 0 {
+                    if let Err(e) = verify_fd_stamp(stat_file, *expected_stamp) {
+                        return Poll::Ready(Some(Err(e)));
+                    }
+                    let actual: [u8; 16] = hasher.finalize_reset().into();
+                    if actual != *expected_md5 {
+                        return Poll::Ready(Some(Err(io::Error::other(
+                            "object digest changed during stream",
+                        ))));
+                    }
+                }
                 Poll::Ready(Some(Ok(Bytes::copy_from_slice(filled))))
             }
         }
@@ -727,7 +780,7 @@ pub fn handle_s3(
     raw_query: &str,
     headers: &HeaderMap,
 ) -> S3Reply {
-    prepare_s3_reply(cfg, method, raw_path, raw_query, headers).into_s3_reply()
+    prepare_s3_reply(cfg, method, raw_path, raw_query, headers, false).into_s3_reply()
 }
 
 fn object_reply(
@@ -736,6 +789,7 @@ fn object_reply(
     canon_root: &Path,
     rel: &str,
     src: Option<String>,
+    stream_large: bool,
 ) -> PreparedReply {
     let no_such_key = |src| {
         PreparedReply::from_reply(
@@ -753,34 +807,48 @@ fn object_reply(
         return no_such_key(src);
     };
     let (size, etag, body) = if method == Method::HEAD {
-        let Some((_, size, etag, _)) = hash_opened_file(&canon_file, &mut file, &meta) else {
+        let Some((_, size, digest, _)) = hash_opened_file(&canon_file, &mut file, &meta) else {
             return no_such_key(src);
         };
-        (size, etag, S3Body::Bytes(Vec::new()))
-    } else if meta.len() <= INLINE_READ_LIMIT {
+        (size, hex::encode(digest), S3Body::Bytes(Vec::new()))
+    } else if !stream_large || meta.len() <= INLINE_READ_LIMIT {
         let stamp_before = stamp_from_meta(&meta);
-        let mut data = Vec::with_capacity(meta.len() as usize);
+        let mut data = Vec::with_capacity(meta.len().min(INLINE_READ_LIMIT) as usize);
         if file.read_to_end(&mut data).is_err() {
             return no_such_key(src);
         }
-        let etag = hex::encode(Md5::digest(&data));
+        let digest: [u8; 16] = Md5::digest(&data).into();
         if let Ok(m_after) = file.metadata() {
             let stamp_after = stamp_from_meta(&m_after);
             if stamp_after == stamp_before && data.len() as u64 == stamp_after.len {
-                etag_cache_put(&canon_file, stamp_after, etag.clone());
+                etag_cache_put(&canon_file, stamp_after, digest);
             }
         }
         let size = data.len() as u64;
-        (size, etag, S3Body::Bytes(data))
+        (size, hex::encode(digest), S3Body::Bytes(data))
     } else {
-        let Some((_, size, etag, was_read)) = hash_opened_file(&canon_file, &mut file, &meta)
-        else {
+        let stamp_before = stamp_from_meta(&meta);
+        let Some((_, _, digest, was_read)) = hash_opened_file(&canon_file, &mut file, &meta) else {
             return no_such_key(src);
         };
         if was_read && file.seek(SeekFrom::Start(0)).is_err() {
             return no_such_key(src);
         }
-        (size, etag, S3Body::File { file, len: size })
+        let Ok(stat_file) = file.try_clone() else {
+            return no_such_key(src);
+        };
+        let len = stamp_before.len;
+        (
+            len,
+            hex::encode(digest),
+            S3Body::File {
+                file,
+                stat_file,
+                len,
+                expected_stamp: stamp_before,
+                expected_md5: digest,
+            },
+        )
     };
     let mut hdrs = base_headers();
     hdrs.extend([
@@ -804,6 +872,7 @@ fn prepare_s3_reply(
     raw_path: &str,
     raw_query: &str,
     headers: &HeaderMap,
+    stream_large: bool,
 ) -> PreparedReply {
     let query = parse_query(raw_query);
     let host = host_no_port(headers);
@@ -934,7 +1003,7 @@ fn prepare_s3_reply(
         );
     };
     let rel = format!("{bucket}/{key}");
-    object_reply(cfg, method, &canon_root, &rel, src)
+    object_reply(cfg, method, &canon_root, &rel, src, stream_large)
 }
 
 pub fn router(cfg: Arc<S3Config>) -> Router {
@@ -974,6 +1043,7 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
             &path_blocking,
             &query_blocking,
             &headers_blocking,
+            true,
         )
     })
     .await
@@ -1011,9 +1081,19 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
     }
     let body = match reply.body {
         S3Body::Bytes(b) => Body::from(b),
-        S3Body::File { file, len } => {
-            Body::from_stream(FileChunkStream::new(tokio::fs::File::from_std(file), len))
-        }
+        S3Body::File {
+            file,
+            stat_file,
+            len,
+            expected_stamp,
+            expected_md5,
+        } => Body::from_stream(FileChunkStream::new(
+            tokio::fs::File::from_std(file),
+            stat_file,
+            len,
+            expected_stamp,
+            expected_md5,
+        )),
     };
     builder
         .body(body)
@@ -1712,5 +1792,92 @@ mod tests {
             Some(expected_cred_src.as_str())
         );
         assert!(entries[3]["cred_src"].is_null());
+    }
+
+    #[tokio::test]
+    async fn streaming_body_aborts_when_object_rewritten_after_first_chunk() {
+        use std::os::unix::fs::FileExt;
+
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("buckets");
+        fs::create_dir_all(root.join("backups")).unwrap();
+        let obj_path = root.join("backups/streamed.bin");
+        let len = (2 << 20) + 1;
+        fs::write(&obj_path, vec![b'A'; len]).unwrap();
+
+        let (cfg, _) = sample_cfg_and_hdrs(root, vec!["backups"]);
+        let cfg = Arc::new(cfg);
+
+        let make_req = || {
+            Request::builder()
+                .method(Method::GET)
+                .uri("/backups/streamed.bin")
+                .header("host", "localhost")
+                .header(
+                    "authorization",
+                    "AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123/20261201/us-east-1/s3/aws4_request",
+                )
+                .body(Body::empty())
+                .unwrap()
+        };
+
+        // Unchanged object streams all bytes with matching MD5 == ETag.
+        let resp = handle_axum(State(Arc::clone(&cfg)), make_req()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let etag = resp
+            .headers()
+            .get("etag")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .trim_matches('"')
+            .to_string();
+        let mut stream = resp.into_body().into_data_stream();
+        let mut hasher = Md5::new();
+        let mut total = 0usize;
+        while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
+        {
+            let bytes = chunk.expect("unchanged object stream must not error");
+            hasher.update(&bytes);
+            total += bytes.len();
+        }
+        assert_eq!(total, len);
+        assert_eq!(hex::encode(hasher.finalize()), etag);
+
+        // Rewrite the file in place (same size) after receiving the first chunk: stream must error before full Content-Length.
+        let resp = handle_axum(State(Arc::clone(&cfg)), make_req()).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let mut stream = resp.into_body().into_data_stream();
+        let first = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx))
+            .await
+            .expect("first chunk must exist")
+            .expect("first chunk must succeed");
+        assert!(!first.is_empty());
+        let mut received = first.len();
+
+        std::thread::sleep(Duration::from_millis(25));
+        let wf = fs::OpenOptions::new().write(true).open(&obj_path).unwrap();
+        wf.write_all_at(&vec![b'B'; len], 0).unwrap();
+        drop(wf);
+
+        let mut saw_error = false;
+        while let Some(chunk) = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next(cx)).await
+        {
+            match chunk {
+                Ok(bytes) => received += bytes.len(),
+                Err(_) => {
+                    saw_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            saw_error,
+            "expected stream error after in-place rewrite, but received {received}/{len} bytes cleanly"
+        );
+        assert!(
+            received < len,
+            "stream must abort before sending full Content-Length ({received}/{len})"
+        );
     }
 }
