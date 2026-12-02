@@ -7,6 +7,7 @@ members = [
     "crates/artexpot-server",
     "crates/artexpot-listener",
     "crates/artexpot-ctl",
+    "crates/artexpot-regress",
 ]
 
 [workspace.package]

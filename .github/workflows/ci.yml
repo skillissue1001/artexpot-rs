@@ -54,11 +54,14 @@ jobs:
       - name: Run Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Build workspace binaries (spawned by the artexpot-regress history tests)
+        run: cargo build --workspace --bins
+
       - name: Run workspace tests and live everystate conform checks
         run: cargo test --workspace
 
-      - name: Run Cloudflare Worker edge adapter tests
-        run: node --test deploy/shield/cloudflare-worker.test.mjs
+      - name: Run Cloudflare Worker edge adapter tests and edge bug-history properties
+        run: node --test deploy/shield/cloudflare-worker.test.mjs deploy/shield/regress-history.test.mjs
 
   cargo-audit:
     name: Dependency Security Audit (cargo-audit)
