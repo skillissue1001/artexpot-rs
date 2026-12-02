@@ -553,6 +553,8 @@ struct CoordinatorState {
     waf_healthy: bool,
     paused: bool,
     remote_blocks: HashMap<String, u64>,
+    remote_gen: HashMap<String, u64>,
+    gen_seq: u64,
     pending_deletes: BTreeSet<String>,
     api_writes: u32,
     max_api_writes: u32,
@@ -563,6 +565,38 @@ impl CoordinatorState {
         if now.saturating_sub(self.window_start_secs) >= WAF_WRITE_WINDOW_SECS {
             self.window_start_secs = now;
             self.api_writes = 0;
+        }
+    }
+    fn key_gen(&self, key: &str) -> u64 {
+        self.remote_gen.get(key).copied().unwrap_or(0)
+    }
+    fn bump_key_gen(&mut self, key: &str) -> u64 {
+        self.gen_seq = self.gen_seq.saturating_add(1);
+        let next = self.gen_seq;
+        self.remote_gen.insert(key.to_string(), next);
+        next
+    }
+    fn record_remote_write(&mut self, source: &str, expires_at: u64) -> u64 {
+        let next = self.bump_key_gen(source);
+        self.remote_blocks.insert(source.to_string(), expires_at);
+        self.pending_deletes.remove(source);
+        next
+    }
+    fn snapshot_gens(&self, keys: impl IntoIterator<Item = String>) -> Vec<(String, u64)> {
+        keys.into_iter()
+            .map(|k| {
+                let snap = self.key_gen(&k);
+                (k, snap)
+            })
+            .collect()
+    }
+    fn retire_deleted(&mut self, batch: &[(String, u64)]) {
+        for (s, snap_gen) in batch {
+            if self.key_gen(s) == *snap_gen {
+                self.remote_blocks.remove(s);
+                self.pending_deletes.remove(s);
+                self.remote_gen.remove(s);
+            }
         }
     }
     fn try_reserve_write(&mut self, now: u64) -> bool {
@@ -595,7 +629,7 @@ impl CoordinatorState {
             self.try_reserve_write(now)
         }
     }
-    fn enter_pause(&mut self) -> (Vec<String>, bool) {
+    fn enter_pause(&mut self) -> (Vec<(String, u64)>, bool) {
         let was_paused = self.paused;
         self.paused = true;
         let mut keys: BTreeSet<String> = self.pending_deletes.clone();
@@ -606,7 +640,7 @@ impl CoordinatorState {
             }
             keys.insert(k.clone());
         }
-        (keys.into_iter().collect(), !was_paused || added)
+        (self.snapshot_gens(keys), !was_paused || added)
     }
 }
 
@@ -615,6 +649,7 @@ pub struct BlockCoordinator {
     _state_dir: PathBuf,
     local: Arc<LocalBlockSink>,
     remote: Option<Arc<dyn WafBlockSink>>,
+    remote_io: tokio::sync::RwLock<()>,
     coord: Mutex<CoordinatorState>,
     trace: Option<Arc<TraceRecorder>>,
 }
@@ -631,6 +666,7 @@ impl BlockCoordinator {
             _state_dir: state_dir.into(),
             local,
             remote,
+            remote_io: tokio::sync::RwLock::new(()),
             trace: None,
             coord: Mutex::new(CoordinatorState {
                 logical_now: 0,
@@ -639,6 +675,8 @@ impl BlockCoordinator {
                 waf_healthy: true,
                 paused: false,
                 remote_blocks: disk.remote_blocks.into_iter().collect(),
+                remote_gen: HashMap::new(),
+                gen_seq: 0,
                 pending_deletes: disk.pending_deletes,
                 api_writes: 0,
                 max_api_writes: max_api_writes.max(2),
@@ -701,6 +739,7 @@ impl BlockCoordinator {
         expires_at: u64,
         _logical_ttl: u64,
     ) -> Result<u64, SinkError> {
+        let _io = self.remote_io.read().await;
         let now = now_secs();
         let push_remote = {
             let mut g = self.lock();
@@ -714,14 +753,14 @@ impl BlockCoordinator {
         };
         self.local.block_local(source, expires_at)?;
         if push_remote {
+            let mut write_gen = 0;
             if self.remote.is_some() {
                 let aborted_by_pause = {
                     let mut g = self.lock();
                     if g.paused {
                         true
                     } else {
-                        g.remote_blocks.insert(source.to_string(), expires_at);
-                        g.pending_deletes.remove(source);
+                        write_gen = g.record_remote_write(source, expires_at);
                         false
                     }
                 };
@@ -741,6 +780,7 @@ impl BlockCoordinator {
                     g.remote_blocks.remove(source);
                     if self.remote.is_some() {
                         g.pending_deletes.insert(source.to_string());
+                        g.bump_key_gen(source);
                         if !remote_ok {
                             g.waf_healthy = false;
                         }
@@ -749,6 +789,9 @@ impl BlockCoordinator {
                 } else if remote_ok {
                     if self.remote.is_some() {
                         g.remote_blocks.insert(source.to_string(), expires_at);
+                        if g.key_gen(source) < write_gen {
+                            g.remote_gen.insert(source.to_string(), write_gen);
+                        }
                         g.pending_deletes.remove(source);
                     }
                     false
@@ -835,24 +878,30 @@ impl BlockCoordinator {
         self.recover_and_reconcile_inner(true).await
     }
 
+    /// Retries pending remote deletes once an ordinary write slot is free (at most one 60 s window).
     async fn recover_and_reconcile_inner(
         &self,
         explicit_healthy_signal: bool,
     ) -> Result<usize, SinkError> {
         let now = now_secs();
         let (to_delete, was_healthy) = {
+            let _settled = if self.is_paused() {
+                Some(self.remote_io.write().await)
+            } else {
+                None
+            };
             let mut g = self.lock();
             g.maybe_reset_window(now);
             let was_healthy = g.waf_healthy;
-            let pending: Vec<String> = g.pending_deletes.iter().cloned().collect();
-            if pending.is_empty() {
+            let pending_keys: Vec<String> = g.pending_deletes.iter().cloned().collect();
+            if pending_keys.is_empty() {
                 if !explicit_healthy_signal && self.remote.is_some() {
                     return Ok(0);
                 }
-                (pending, was_healthy)
+                (Vec::new(), was_healthy)
             } else {
                 let can_spend_reserved =
-                    g.waf_healthy && (g.paused || g.deletes_leave_no_remote(&pending));
+                    g.waf_healthy && (g.paused || g.deletes_leave_no_remote(&pending_keys));
                 let allowed = if can_spend_reserved {
                     g.api_writes < g.max_api_writes
                 } else {
@@ -862,12 +911,13 @@ impl BlockCoordinator {
                     return Ok(0);
                 }
                 g.api_writes += 1;
-                (pending, was_healthy)
+                (g.snapshot_gens(pending_keys), was_healthy)
             }
         };
-        if !to_delete.is_empty()
+        let keys: Vec<String> = to_delete.iter().map(|(k, _)| k.clone()).collect();
+        if !keys.is_empty()
             && let Some(r) = &self.remote
-            && r.delete_blocks(&to_delete).await.is_err()
+            && r.delete_blocks(&keys).await.is_err()
         {
             {
                 let mut g = self.lock();
@@ -876,20 +926,18 @@ impl BlockCoordinator {
             self.persist_state()?;
             return Ok(0);
         }
-        let api_writes = {
+        let (api_writes, pending_after) = {
             let mut g = self.lock();
             g.waf_healthy = true;
-            for s in &to_delete {
-                g.remote_blocks.remove(s);
-                g.pending_deletes.remove(s);
-            }
-            g.api_writes
+            g.retire_deleted(&to_delete);
+            (g.api_writes, g.pending_deletes.clone())
         };
         self.persist_state()?;
         if !was_healthy && let Some(tr) = &self.trace {
+            let pending: Vec<&String> = pending_after.iter().collect();
             tr.record_action(
                 "WafRecover",
-                json!({ "wafHealthy": true, "pendingDeletes": [], "apiWrites": api_writes }),
+                json!({ "wafHealthy": true, "pendingDeletes": pending, "apiWrites": api_writes }),
             );
         }
         Ok(to_delete.len())
@@ -897,13 +945,13 @@ impl BlockCoordinator {
 
     async fn apply_remote_deletes(
         &self,
-        keys: &[String],
+        batch: &[(String, u64)],
         can_write: bool,
-        clear_all: bool,
     ) -> Result<(BTreeSet<String>, u64, u32), SinkError> {
+        let keys: Vec<String> = batch.iter().map(|(k, _)| k.clone()).collect();
         let ok = if can_write {
             match &self.remote {
-                Some(r) => r.delete_blocks(keys).await.is_ok(),
+                Some(r) => r.delete_blocks(&keys).await.is_ok(),
                 None => true,
             }
         } else {
@@ -912,21 +960,15 @@ impl BlockCoordinator {
         let res = {
             let mut g = self.lock();
             if ok {
-                if clear_all {
-                    g.remote_blocks.clear();
-                    g.pending_deletes.clear();
-                } else {
-                    for s in keys {
-                        g.remote_blocks.remove(s);
-                        g.pending_deletes.remove(s);
-                    }
-                }
-            } else if !keys.is_empty() {
+                g.retire_deleted(batch);
+            } else if !batch.is_empty() {
                 if can_write {
                     g.waf_healthy = false;
                 }
-                for s in keys {
-                    g.pending_deletes.insert(s.clone());
+                for (s, snap_gen) in batch {
+                    if g.key_gen(s) == *snap_gen {
+                        g.pending_deletes.insert(s.clone());
+                    }
                 }
             }
             (g.pending_deletes.clone(), g.logical_now, g.api_writes)
@@ -937,7 +979,12 @@ impl BlockCoordinator {
 
     pub async fn reconcile_tick(&self, wall_now: u64) -> Result<usize, SinkError> {
         let _ = self.local.expire_local(wall_now)?;
-        let (expired_count, to_delete, can_write, clear_all) = {
+        let (expired_count, to_delete, can_write) = {
+            let _settled = if self.is_paused() {
+                Some(self.remote_io.write().await)
+            } else {
+                None
+            };
             let mut g = self.lock();
             g.logical_now = g.logical_now.saturating_add(1);
             g.maybe_reset_window(wall_now);
@@ -953,15 +1000,13 @@ impl BlockCoordinator {
                     batch.insert(p.clone());
                 }
             }
-            let to_delete: Vec<String> = batch.into_iter().collect();
+            let keys: Vec<String> = batch.into_iter().collect();
             let paused = g.paused;
-            let can =
-                !to_delete.is_empty() && g.try_reserve_delete_write(wall_now, &to_delete, paused);
-            (expired.len(), to_delete, can, paused)
+            let can = !keys.is_empty() && g.try_reserve_delete_write(wall_now, &keys, paused);
+            (expired.len(), g.snapshot_gens(keys), can)
         };
-        let (pending_copy, next_now, api_writes) = self
-            .apply_remote_deletes(&to_delete, can_write, clear_all)
-            .await?;
+        let (pending_copy, next_now, api_writes) =
+            self.apply_remote_deletes(&to_delete, can_write).await?;
         if let Some(tr) = &self.trace {
             let pending: Vec<&String> = pending_copy.iter().collect();
             tr.record_action(
@@ -973,15 +1018,15 @@ impl BlockCoordinator {
     }
 
     pub async fn pause_shield(&self) -> Result<usize, SinkError> {
+        let _io = self.remote_io.write().await;
         let _ = self.local.clear_all_local()?;
-        let (keys, can_write) = {
+        let (batch, can_write) = {
             let mut g = self.lock();
-            let (keys, _) = g.enter_pause();
-            let can = !keys.is_empty() && g.try_reserve_pause_write(now_secs());
-            (keys, can)
+            let (batch, _) = g.enter_pause();
+            let can = !batch.is_empty() && g.try_reserve_pause_write(now_secs());
+            (batch, can)
         };
-        let (pending_copy, _, api_writes) =
-            self.apply_remote_deletes(&keys, can_write, true).await?;
+        let (pending_copy, _, api_writes) = self.apply_remote_deletes(&batch, can_write).await?;
         if let Some(tr) = &self.trace {
             let pending: Vec<&String> = pending_copy.iter().collect();
             tr.record_action(
@@ -989,7 +1034,7 @@ impl BlockCoordinator {
                 json!({ "paused": true, "pendingDeletes": pending, "apiWrites": api_writes }),
             );
         }
-        Ok(keys.len())
+        Ok(batch.len())
     }
 
     pub fn resume_shield(&self) {
@@ -1006,34 +1051,43 @@ impl BlockCoordinator {
         let sources = vec![source.to_string()];
         let removed = self.local.unblock_local(&sources)?;
         if let Some(remote) = &self.remote {
-            let can_write = {
+            let snap_gen = {
                 let mut g = self.lock();
                 if g.try_reserve_write(now_secs()) {
-                    true
+                    Some(g.key_gen(source))
                 } else {
                     g.remote_blocks.remove(source);
                     g.pending_deletes.insert(source.to_string());
-                    false
+                    None
                 }
             };
-            if !can_write {
+            let Some(snap_gen) = snap_gen else {
                 self.persist_state()?;
                 return Ok(removed > 0);
-            }
+            };
             if remote.delete_blocks(&sources).await.is_err() {
                 {
                     let mut g = self.lock();
                     g.waf_healthy = false;
-                    g.pending_deletes.insert(source.to_string());
+                    if g.key_gen(source) == snap_gen {
+                        g.pending_deletes.insert(source.to_string());
+                    }
                 }
                 self.persist_state()?;
                 return Ok(removed > 0);
             }
+            {
+                let mut g = self.lock();
+                g.retire_deleted(&[(source.to_string(), snap_gen)]);
+            }
+            self.persist_state()?;
+            return Ok(removed > 0);
         }
         {
             let mut g = self.lock();
             g.remote_blocks.remove(source);
             g.pending_deletes.remove(source);
+            g.remote_gen.remove(source);
         }
         self.persist_state()?;
         Ok(removed > 0)
