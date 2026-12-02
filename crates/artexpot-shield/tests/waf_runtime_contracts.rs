@@ -452,12 +452,17 @@ async fn paused_tick_completion_does_not_forget_post_resume_rule() {
         .await
         .unwrap();
     coord.resume_shield();
-    coord.block_source("after-resume", 120).await.unwrap();
+    let install = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.block_source("after-resume", 120).await.unwrap() })
+    };
+    tokio::task::yield_now().await;
     remote.finish.notify_one();
     task.await.unwrap();
+    install.await.unwrap();
     let known = coord.remote_blocks_snapshot();
     assert!(
-        known.contains_key("after-resume"),
+        known.contains_key("after-resume") && remote.remote.snapshot() == ["after-resume"],
         "prior paused tick must not forget the post-resume rule (known={known:?})"
     );
     let cleared = coord.pause_shield().await.unwrap();
@@ -492,11 +497,17 @@ async fn paused_tick_completion_does_not_forget_post_resume_rule() {
     .await
     .unwrap();
     coord2.resume_shield();
-    coord2.block_source("same", 120).await.unwrap();
+    let install2 = {
+        let c = Arc::clone(&coord2);
+        tokio::spawn(async move { c.block_source("same", 120).await.unwrap() })
+    };
+    tokio::task::yield_now().await;
     remote2.finish.notify_one();
     task2.await.unwrap();
+    install2.await.unwrap();
     assert!(
-        coord2.remote_blocks_snapshot().contains_key("same"),
+        coord2.remote_blocks_snapshot().contains_key("same")
+            && remote2.remote.snapshot() == ["same"],
         "stale delete ACK must not erase a newer generation of the same key"
     );
     let cleared2 = coord2.pause_shield().await.unwrap();
@@ -548,4 +559,247 @@ async fn pause_does_not_spend_its_last_write_before_inflight_upsert_settles() {
     assert!(!completed_before_upsert);
     assert!(coord.pending_deletes().is_empty());
     assert_eq!(attempts, ["upsert", "delete"]);
+}
+
+#[tokio::test]
+async fn paused_tick_same_key_keeps_provider_and_restored_tracking_equal() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = Arc::new(HoldDelete::default());
+    remote.hold.store(true, Ordering::SeqCst);
+    let load = || {
+        Arc::new(BlockCoordinator::new(
+            dir.path(),
+            Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap()),
+            Some(remote.clone()),
+            5,
+        ))
+    };
+    let coord = load();
+    coord.block_source("same", 120).await.unwrap();
+    coord.set_paused_from_disk(true);
+    let tick = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.reconcile_tick(now_secs()).await.unwrap() })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), remote.started.notified())
+        .await
+        .unwrap();
+    coord.resume_shield();
+    let install = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.block_source("same", 240).await.unwrap() })
+    };
+    let installed_before_delete =
+        tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while !install.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+    remote.finish.notify_one();
+    tick.await.unwrap();
+    let expiry = install.await.unwrap();
+    let tracked: Vec<String> = coord.remote_blocks_snapshot().into_keys().collect();
+    drop(coord);
+    let restored: Vec<String> = load().remote_blocks_snapshot().into_keys().collect();
+    let external = remote.remote.snapshot();
+    assert_eq!(
+        external,
+        ["same"],
+        "a stale delete must not remove an installed generation at the provider (installed_before_delete={installed_before_delete} expiry_set={} tracked={tracked:?} restored={restored:?})",
+        expiry > 0
+    );
+    assert_eq!(tracked, external);
+    assert_eq!(restored, external);
+    assert!(!installed_before_delete);
+}
+
+#[tokio::test]
+async fn resumed_block_survives_older_recovery_delete_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = Arc::new(HoldDelete::default());
+    let load = || {
+        Arc::new(BlockCoordinator::new(
+            dir.path(),
+            Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap()),
+            Some(remote.clone()),
+            5,
+        ))
+    };
+    {
+        let first = load();
+        first.block_source("same", 120).await.unwrap();
+        first.set_paused_from_disk(true);
+        assert_eq!(first.pending_deletes(), ["same"]);
+    }
+    let coord = load();
+    assert!(coord.remote_blocks_snapshot().contains_key("same"));
+    assert_eq!(coord.pending_deletes(), ["same"]);
+    remote.hold.store(true, Ordering::SeqCst);
+    let recovery = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.recover_and_reconcile().await.unwrap() })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), remote.started.notified())
+        .await
+        .unwrap();
+    let upsert = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.block_source("same", 240).await.unwrap() })
+    };
+    let upsert_before_recovery =
+        tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while !upsert.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+    remote.finish.notify_one();
+    let count = recovery.await.unwrap();
+    upsert.await.unwrap();
+    let tracked: Vec<String> = coord.remote_blocks_snapshot().into_keys().collect();
+    let external = remote.remote.snapshot();
+    assert_eq!(
+        external,
+        ["same"],
+        "recovery must not delete the newly installed generation at the provider (upsert_before_recovery={upsert_before_recovery} recovery_deleted={count} tracked={tracked:?})"
+    );
+    assert_eq!(tracked, external);
+    assert!(!upsert_before_recovery);
+    assert!(coord.pending_deletes().is_empty());
+}
+
+#[tokio::test]
+async fn unblock_settles_inflight_upsert_before_deleting() {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = Arc::new(HoldUpsert::default());
+    let coord = Arc::new(BlockCoordinator::new(
+        dir.path(),
+        Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap()),
+        Some(remote.clone()),
+        5,
+    ));
+    let upsert = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.block_source("owned", 120).await.unwrap() })
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(3), remote.started.notified())
+        .await
+        .unwrap();
+    let unblock = {
+        let c = Arc::clone(&coord);
+        tokio::spawn(async move { c.unblock_source("owned").await.unwrap() })
+    };
+    let acknowledged_before_upsert =
+        tokio::time::timeout(std::time::Duration::from_millis(250), async {
+            while !unblock.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .is_ok();
+    remote.finish.notify_one();
+    upsert.await.unwrap();
+    let removed = unblock.await.unwrap();
+    let tracked: Vec<String> = coord.remote_blocks_snapshot().into_keys().collect();
+    let external = remote.remote.snapshot();
+    assert!(
+        removed && external.is_empty(),
+        "acknowledged unblock must remove the in-flight rule (ack_before_upsert={acknowledged_before_upsert} removed={removed} external={external:?} tracked={tracked:?})"
+    );
+    assert_eq!(tracked, external);
+    assert!(!acknowledged_before_upsert);
+}
+
+#[derive(Debug, Default)]
+struct HungSink {
+    remote: Remote,
+    hang_upsert: AtomicBool,
+    hang_delete: AtomicBool,
+    upsert_started: tokio::sync::Notify,
+}
+
+impl WafBlockSink for HungSink {
+    fn name(&self) -> &'static str {
+        "hung"
+    }
+    fn upsert_block<'a>(&'a self, s: &'a str, e: u64) -> SinkFuture<'a, Result<(), SinkError>> {
+        Box::pin(async move {
+            self.upsert_started.notify_one();
+            if self.hang_upsert.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.remote.upsert_block(s, e).await
+        })
+    }
+    fn delete_blocks<'a>(&'a self, ss: &'a [String]) -> SinkFuture<'a, Result<(), SinkError>> {
+        Box::pin(async move {
+            if self.hang_delete.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
+            self.remote.delete_blocks(ss).await
+        })
+    }
+}
+
+#[tokio::test]
+async fn hung_remote_sink_times_out_and_keeps_pause_pending() {
+    let bound = std::time::Duration::from_secs(12);
+
+    let hung_delete = async {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(HungSink::default());
+        remote.hang_delete.store(true, Ordering::SeqCst);
+        let coord = Arc::new(BlockCoordinator::new(
+            dir.path(),
+            Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap()),
+            Some(remote),
+            5,
+        ));
+        coord.block_source("owned", 120).await.unwrap();
+        let paused = tokio::time::timeout(bound, coord.pause_shield())
+            .await
+            .expect("pause_shield must complete within remote timeout when delete hangs")
+            .unwrap();
+        assert_eq!(paused, 1);
+        assert!(coord.is_paused());
+        assert!(!coord.waf_healthy());
+        assert_eq!(coord.pending_deletes(), vec!["owned".to_string()]);
+    };
+
+    let hung_upsert = async {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = Arc::new(HungSink::default());
+        remote.hang_upsert.store(true, Ordering::SeqCst);
+        remote.hang_delete.store(true, Ordering::SeqCst);
+        let coord = Arc::new(BlockCoordinator::new(
+            dir.path(),
+            Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap()),
+            Some(remote.clone()),
+            5,
+        ));
+        let blk = {
+            let c = Arc::clone(&coord);
+            tokio::spawn(async move { c.block_source("owned", 120).await.unwrap() })
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            remote.upsert_started.notified(),
+        )
+        .await
+        .unwrap();
+        let paused = tokio::time::timeout(bound, coord.pause_shield())
+            .await
+            .expect("pause_shield must complete within remote timeout when upsert hangs")
+            .unwrap();
+        blk.await.unwrap();
+        assert_eq!(paused, 1);
+        assert!(coord.is_paused());
+        assert!(!coord.waf_healthy());
+        assert_eq!(coord.pending_deletes(), vec!["owned".to_string()]);
+    };
+
+    tokio::join!(hung_delete, hung_upsert);
 }

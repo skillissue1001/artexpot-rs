@@ -21,6 +21,7 @@ use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 pub const WAF_WRITE_WINDOW_SECS: u64 = 60;
+pub const WAF_REMOTE_IO_TIMEOUT: Duration = Duration::from_secs(10);
 pub type SinkFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 static DEFAULT_TLS: LazyLock<TlsConnector> =
     LazyLock::new(|| build_tls_connector(default_root_store()).expect("default webpki TLS"));
@@ -553,8 +554,6 @@ struct CoordinatorState {
     waf_healthy: bool,
     paused: bool,
     remote_blocks: HashMap<String, u64>,
-    remote_gen: HashMap<String, u64>,
-    gen_seq: u64,
     pending_deletes: BTreeSet<String>,
     api_writes: u32,
     max_api_writes: u32,
@@ -567,36 +566,10 @@ impl CoordinatorState {
             self.api_writes = 0;
         }
     }
-    fn key_gen(&self, key: &str) -> u64 {
-        self.remote_gen.get(key).copied().unwrap_or(0)
-    }
-    fn bump_key_gen(&mut self, key: &str) -> u64 {
-        self.gen_seq = self.gen_seq.saturating_add(1);
-        let next = self.gen_seq;
-        self.remote_gen.insert(key.to_string(), next);
-        next
-    }
-    fn record_remote_write(&mut self, source: &str, expires_at: u64) -> u64 {
-        let next = self.bump_key_gen(source);
-        self.remote_blocks.insert(source.to_string(), expires_at);
-        self.pending_deletes.remove(source);
-        next
-    }
-    fn snapshot_gens(&self, keys: impl IntoIterator<Item = String>) -> Vec<(String, u64)> {
-        keys.into_iter()
-            .map(|k| {
-                let snap = self.key_gen(&k);
-                (k, snap)
-            })
-            .collect()
-    }
-    fn retire_deleted(&mut self, batch: &[(String, u64)]) {
-        for (s, snap_gen) in batch {
-            if self.key_gen(s) == *snap_gen {
-                self.remote_blocks.remove(s);
-                self.pending_deletes.remove(s);
-                self.remote_gen.remove(s);
-            }
+    fn retire_deleted(&mut self, keys: &[String]) {
+        for s in keys {
+            self.remote_blocks.remove(s);
+            self.pending_deletes.remove(s);
         }
     }
     fn try_reserve_write(&mut self, now: u64) -> bool {
@@ -629,7 +602,7 @@ impl CoordinatorState {
             self.try_reserve_write(now)
         }
     }
-    fn enter_pause(&mut self) -> (Vec<(String, u64)>, bool) {
+    fn enter_pause(&mut self) -> (Vec<String>, bool) {
         let was_paused = self.paused;
         self.paused = true;
         let mut keys: BTreeSet<String> = self.pending_deletes.clone();
@@ -640,7 +613,7 @@ impl CoordinatorState {
             }
             keys.insert(k.clone());
         }
-        (self.snapshot_gens(keys), !was_paused || added)
+        (keys.into_iter().collect(), !was_paused || added)
     }
 }
 
@@ -649,7 +622,7 @@ pub struct BlockCoordinator {
     _state_dir: PathBuf,
     local: Arc<LocalBlockSink>,
     remote: Option<Arc<dyn WafBlockSink>>,
-    remote_io: tokio::sync::RwLock<()>,
+    remote_io: tokio::sync::Mutex<()>,
     coord: Mutex<CoordinatorState>,
     trace: Option<Arc<TraceRecorder>>,
 }
@@ -666,7 +639,7 @@ impl BlockCoordinator {
             _state_dir: state_dir.into(),
             local,
             remote,
-            remote_io: tokio::sync::RwLock::new(()),
+            remote_io: tokio::sync::Mutex::new(()),
             trace: None,
             coord: Mutex::new(CoordinatorState {
                 logical_now: 0,
@@ -675,8 +648,6 @@ impl BlockCoordinator {
                 waf_healthy: true,
                 paused: false,
                 remote_blocks: disk.remote_blocks.into_iter().collect(),
-                remote_gen: HashMap::new(),
-                gen_seq: 0,
                 pending_deletes: disk.pending_deletes,
                 api_writes: 0,
                 max_api_writes: max_api_writes.max(2),
@@ -733,15 +704,43 @@ impl BlockCoordinator {
             .await
     }
 
+    async fn call_remote_upsert(&self, source: &str, expires_at: u64) -> bool {
+        match &self.remote {
+            Some(r) => matches!(
+                tokio::time::timeout(WAF_REMOTE_IO_TIMEOUT, r.upsert_block(source, expires_at))
+                    .await,
+                Ok(Ok(()))
+            ),
+            None => true,
+        }
+    }
+
+    async fn call_remote_delete(&self, keys: &[String]) -> bool {
+        match &self.remote {
+            Some(r) => matches!(
+                tokio::time::timeout(WAF_REMOTE_IO_TIMEOUT, r.delete_blocks(keys)).await,
+                Ok(Ok(()))
+            ),
+            None => true,
+        }
+    }
+
+    fn record_block_trace(&self) {
+        if let Some(tr) = &self.trace {
+            let g = self.lock();
+            let pending: Vec<&String> = g.pending_deletes.iter().collect();
+            tr.record_action("BlockSource", json!({ "apiWrites": g.api_writes, "pendingDeletes": pending, "failClosedOccurred": false, "unmanagedMutated": false }));
+        }
+    }
+
     pub async fn block_source_at(
         &self,
         source: &str,
         expires_at: u64,
         _logical_ttl: u64,
     ) -> Result<u64, SinkError> {
-        let _io = self.remote_io.read().await;
         let now = now_secs();
-        let push_remote = {
+        let may_push_remote = {
             let mut g = self.lock();
             if g.paused {
                 return Ok(0);
@@ -749,18 +748,35 @@ impl BlockCoordinator {
             if let Some(existing) = self.local.active_expiry(source, now) {
                 return Ok(existing);
             }
-            g.try_reserve_write(now)
-        };
-        self.local.block_local(source, expires_at)?;
-        if push_remote {
-            let mut write_gen = 0;
             if self.remote.is_some() {
+                g.maybe_reset_window(now);
+                g.waf_healthy && g.api_writes + 1 < g.max_api_writes
+            } else {
+                false
+            }
+        };
+        if may_push_remote {
+            let _io = self.remote_io.lock().await;
+            let now = now_secs();
+            let push_remote = {
+                let mut g = self.lock();
+                if g.paused {
+                    return Ok(0);
+                }
+                if let Some(existing) = self.local.active_expiry(source, now) {
+                    return Ok(existing);
+                }
+                g.try_reserve_write(now)
+            };
+            if push_remote {
+                self.local.block_local(source, expires_at)?;
                 let aborted_by_pause = {
                     let mut g = self.lock();
                     if g.paused {
                         true
                     } else {
-                        write_gen = g.record_remote_write(source, expires_at);
+                        g.remote_blocks.insert(source.to_string(), expires_at);
+                        g.pending_deletes.remove(source);
                         false
                     }
                 };
@@ -769,54 +785,45 @@ impl BlockCoordinator {
                     return Ok(0);
                 }
                 self.persist_state()?;
-            }
-            let remote_ok = match &self.remote {
-                Some(r) => r.upsert_block(source, expires_at).await.is_ok(),
-                None => true,
-            };
-            let paused_after = {
-                let mut g = self.lock();
-                if g.paused {
-                    g.remote_blocks.remove(source);
-                    if self.remote.is_some() {
+                let remote_ok = self.call_remote_upsert(source, expires_at).await;
+                let paused_after = {
+                    let mut g = self.lock();
+                    if g.paused {
+                        g.remote_blocks.remove(source);
                         g.pending_deletes.insert(source.to_string());
-                        g.bump_key_gen(source);
                         if !remote_ok {
                             g.waf_healthy = false;
                         }
-                    }
-                    true
-                } else if remote_ok {
-                    if self.remote.is_some() {
+                        true
+                    } else if remote_ok {
                         g.remote_blocks.insert(source.to_string(), expires_at);
-                        if g.key_gen(source) < write_gen {
-                            g.remote_gen.insert(source.to_string(), write_gen);
-                        }
                         g.pending_deletes.remove(source);
-                    }
-                    false
-                } else {
-                    g.waf_healthy = false;
-                    if self.remote.is_some() {
+                        false
+                    } else {
+                        g.waf_healthy = false;
                         g.pending_deletes.insert(source.to_string());
+                        false
                     }
-                    false
+                };
+                if paused_after {
+                    let _ = self.local.unblock_local(&[source.to_string()]);
+                    self.persist_state()?;
+                    return Ok(0);
                 }
-            };
-            if paused_after {
-                let _ = self.local.unblock_local(&[source.to_string()]);
                 self.persist_state()?;
-                return Ok(0);
-            }
-            if self.remote.is_some() {
-                self.persist_state()?;
+                self.record_block_trace();
+                return Ok(expires_at);
             }
         }
-        if let Some(tr) = &self.trace {
-            let g = self.lock();
-            let pending: Vec<&String> = g.pending_deletes.iter().collect();
-            tr.record_action("BlockSource", json!({ "apiWrites": g.api_writes, "pendingDeletes": pending, "failClosedOccurred": false, "unmanagedMutated": false }));
+        if self.lock().paused {
+            return Ok(0);
         }
+        self.local.block_local(source, expires_at)?;
+        if self.lock().paused {
+            let _ = self.local.unblock_local(&[source.to_string()]);
+            return Ok(0);
+        }
+        self.record_block_trace();
         Ok(expires_at)
     }
 
@@ -883,13 +890,13 @@ impl BlockCoordinator {
         &self,
         explicit_healthy_signal: bool,
     ) -> Result<usize, SinkError> {
+        let _io = if self.remote.is_some() {
+            Some(self.remote_io.lock().await)
+        } else {
+            None
+        };
         let now = now_secs();
-        let (to_delete, was_healthy) = {
-            let _settled = if self.is_paused() {
-                Some(self.remote_io.write().await)
-            } else {
-                None
-            };
+        let (keys, was_healthy) = {
             let mut g = self.lock();
             g.maybe_reset_window(now);
             let was_healthy = g.waf_healthy;
@@ -911,14 +918,10 @@ impl BlockCoordinator {
                     return Ok(0);
                 }
                 g.api_writes += 1;
-                (g.snapshot_gens(pending_keys), was_healthy)
+                (pending_keys, was_healthy)
             }
         };
-        let keys: Vec<String> = to_delete.iter().map(|(k, _)| k.clone()).collect();
-        if !keys.is_empty()
-            && let Some(r) = &self.remote
-            && r.delete_blocks(&keys).await.is_err()
-        {
+        if !keys.is_empty() && !self.call_remote_delete(&keys).await {
             {
                 let mut g = self.lock();
                 g.waf_healthy = false;
@@ -929,7 +932,7 @@ impl BlockCoordinator {
         let (api_writes, pending_after) = {
             let mut g = self.lock();
             g.waf_healthy = true;
-            g.retire_deleted(&to_delete);
+            g.retire_deleted(&keys);
             (g.api_writes, g.pending_deletes.clone())
         };
         self.persist_state()?;
@@ -940,35 +943,29 @@ impl BlockCoordinator {
                 json!({ "wafHealthy": true, "pendingDeletes": pending, "apiWrites": api_writes }),
             );
         }
-        Ok(to_delete.len())
+        Ok(keys.len())
     }
 
     async fn apply_remote_deletes(
         &self,
-        batch: &[(String, u64)],
+        keys: &[String],
         can_write: bool,
     ) -> Result<(BTreeSet<String>, u64, u32), SinkError> {
-        let keys: Vec<String> = batch.iter().map(|(k, _)| k.clone()).collect();
         let ok = if can_write {
-            match &self.remote {
-                Some(r) => r.delete_blocks(&keys).await.is_ok(),
-                None => true,
-            }
+            self.call_remote_delete(keys).await
         } else {
             false
         };
         let res = {
             let mut g = self.lock();
             if ok {
-                g.retire_deleted(batch);
-            } else if !batch.is_empty() {
+                g.retire_deleted(keys);
+            } else if !keys.is_empty() {
                 if can_write {
                     g.waf_healthy = false;
                 }
-                for (s, snap_gen) in batch {
-                    if g.key_gen(s) == *snap_gen {
-                        g.pending_deletes.insert(s.clone());
-                    }
+                for s in keys {
+                    g.pending_deletes.insert(s.clone());
                 }
             }
             (g.pending_deletes.clone(), g.logical_now, g.api_writes)
@@ -979,12 +976,12 @@ impl BlockCoordinator {
 
     pub async fn reconcile_tick(&self, wall_now: u64) -> Result<usize, SinkError> {
         let _ = self.local.expire_local(wall_now)?;
-        let (expired_count, to_delete, can_write) = {
-            let _settled = if self.is_paused() {
-                Some(self.remote_io.write().await)
-            } else {
-                None
-            };
+        let _io = if self.remote.is_some() {
+            Some(self.remote_io.lock().await)
+        } else {
+            None
+        };
+        let (expired_count, keys, can_write) = {
             let mut g = self.lock();
             g.logical_now = g.logical_now.saturating_add(1);
             g.maybe_reset_window(wall_now);
@@ -1003,10 +1000,10 @@ impl BlockCoordinator {
             let keys: Vec<String> = batch.into_iter().collect();
             let paused = g.paused;
             let can = !keys.is_empty() && g.try_reserve_delete_write(wall_now, &keys, paused);
-            (expired.len(), g.snapshot_gens(keys), can)
+            (expired.len(), keys, can)
         };
         let (pending_copy, next_now, api_writes) =
-            self.apply_remote_deletes(&to_delete, can_write).await?;
+            self.apply_remote_deletes(&keys, can_write).await?;
         if let Some(tr) = &self.trace {
             let pending: Vec<&String> = pending_copy.iter().collect();
             tr.record_action(
@@ -1018,15 +1015,19 @@ impl BlockCoordinator {
     }
 
     pub async fn pause_shield(&self) -> Result<usize, SinkError> {
-        let _io = self.remote_io.write().await;
-        let _ = self.local.clear_all_local()?;
-        let (batch, can_write) = {
-            let mut g = self.lock();
-            let (batch, _) = g.enter_pause();
-            let can = !batch.is_empty() && g.try_reserve_pause_write(now_secs());
-            (batch, can)
+        let _io = if self.remote.is_some() {
+            Some(self.remote_io.lock().await)
+        } else {
+            None
         };
-        let (pending_copy, _, api_writes) = self.apply_remote_deletes(&batch, can_write).await?;
+        let (keys, can_write) = {
+            let mut g = self.lock();
+            let (keys, _) = g.enter_pause();
+            let can = !keys.is_empty() && g.try_reserve_pause_write(now_secs());
+            (keys, can)
+        };
+        let _ = self.local.clear_all_local()?;
+        let (pending_copy, _, api_writes) = self.apply_remote_deletes(&keys, can_write).await?;
         if let Some(tr) = &self.trace {
             let pending: Vec<&String> = pending_copy.iter().collect();
             tr.record_action(
@@ -1034,7 +1035,7 @@ impl BlockCoordinator {
                 json!({ "paused": true, "pendingDeletes": pending, "apiWrites": api_writes }),
             );
         }
-        Ok(batch.len())
+        Ok(keys.len())
     }
 
     pub fn resume_shield(&self) {
@@ -1049,45 +1050,44 @@ impl BlockCoordinator {
 
     pub async fn unblock_source(&self, source: &str) -> Result<bool, SinkError> {
         let sources = vec![source.to_string()];
-        let removed = self.local.unblock_local(&sources)?;
-        if let Some(remote) = &self.remote {
-            let snap_gen = {
-                let mut g = self.lock();
-                if g.try_reserve_write(now_secs()) {
-                    Some(g.key_gen(source))
-                } else {
-                    g.remote_blocks.remove(source);
-                    g.pending_deletes.insert(source.to_string());
-                    None
-                }
-            };
-            let Some(snap_gen) = snap_gen else {
-                self.persist_state()?;
-                return Ok(removed > 0);
-            };
-            if remote.delete_blocks(&sources).await.is_err() {
-                {
-                    let mut g = self.lock();
-                    g.waf_healthy = false;
-                    if g.key_gen(source) == snap_gen {
-                        g.pending_deletes.insert(source.to_string());
-                    }
-                }
-                self.persist_state()?;
-                return Ok(removed > 0);
-            }
+        if self.remote.is_none() {
+            let removed = self.local.unblock_local(&sources)?;
             {
                 let mut g = self.lock();
-                g.retire_deleted(&[(source.to_string(), snap_gen)]);
+                g.remote_blocks.remove(source);
+                g.pending_deletes.remove(source);
+            }
+            self.persist_state()?;
+            return Ok(removed > 0);
+        }
+        let _io = self.remote_io.lock().await;
+        let removed = self.local.unblock_local(&sources)?;
+        let can_write = {
+            let mut g = self.lock();
+            if g.try_reserve_write(now_secs()) {
+                true
+            } else {
+                g.remote_blocks.remove(source);
+                g.pending_deletes.insert(source.to_string());
+                false
+            }
+        };
+        if !can_write {
+            self.persist_state()?;
+            return Ok(removed > 0);
+        }
+        if !self.call_remote_delete(&sources).await {
+            {
+                let mut g = self.lock();
+                g.waf_healthy = false;
+                g.pending_deletes.insert(source.to_string());
             }
             self.persist_state()?;
             return Ok(removed > 0);
         }
         {
             let mut g = self.lock();
-            g.remote_blocks.remove(source);
-            g.pending_deletes.remove(source);
-            g.remote_gen.remove(source);
+            g.retire_deleted(&sources);
         }
         self.persist_state()?;
         Ok(removed > 0)
@@ -1680,5 +1680,141 @@ mod tests {
         coord2.block_source("203.0.113.12", 60).await.unwrap();
         assert_eq!(coord2.pause_shield().await.unwrap(), 0);
         assert!(coord2.pending_deletes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reblock_of_active_source_keeps_first_expiry_on_local_path() {
+        #[derive(Debug, Default)]
+        struct CountSink {
+            upserts: AtomicUsize,
+        }
+        impl WafBlockSink for CountSink {
+            fn name(&self) -> &'static str {
+                "count"
+            }
+            fn upsert_block<'a>(
+                &'a self,
+                _s: &'a str,
+                _e: u64,
+            ) -> SinkFuture<'a, Result<(), SinkError>> {
+                self.upserts.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn delete_blocks<'a>(
+                &'a self,
+                _s: &'a [String],
+            ) -> SinkFuture<'a, Result<(), SinkError>> {
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        // Local-only coordinator (remote = None): re-block with longer TTL keeps first expiry.
+        let dir_none = tempdir().unwrap();
+        let coord_none = BlockCoordinator::new(
+            dir_none.path(),
+            Arc::new(LocalBlockSink::load(dir_none.path(), 0).unwrap()),
+            None,
+            2,
+        );
+        let first_none = coord_none.block_source("203.0.113.40", 60).await.unwrap();
+        let second_none = coord_none.block_source("203.0.113.40", 600).await.unwrap();
+        assert_eq!(second_none, first_none);
+        assert_eq!(
+            coord_none.local().active_expiry("203.0.113.40", now_secs()),
+            Some(first_none)
+        );
+
+        // Remote coordinator with ordinary write budget spent: re-block keeps first expiry & no extra upsert.
+        let dir_spent = tempdir().unwrap();
+        let remote = Arc::new(CountSink::default());
+        let coord_spent = BlockCoordinator::new(
+            dir_spent.path(),
+            Arc::new(LocalBlockSink::load(dir_spent.path(), 0).unwrap()),
+            Some(Arc::clone(&remote) as Arc<dyn WafBlockSink>),
+            2,
+        );
+        let first_spent = coord_spent.block_source("203.0.113.41", 60).await.unwrap();
+        assert_eq!(remote.upserts.load(Ordering::SeqCst), 1);
+        let second_spent = coord_spent.block_source("203.0.113.41", 600).await.unwrap();
+        assert_eq!(second_spent, first_spent);
+        assert_eq!(
+            coord_spent
+                .local()
+                .active_expiry("203.0.113.41", now_secs()),
+            Some(first_spent)
+        );
+        assert_eq!(remote.upserts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn concurrent_reblock_of_same_source_upserts_once() {
+        #[derive(Debug, Default)]
+        struct BarrierSink {
+            upserts: AtomicUsize,
+            delete_started: tokio::sync::Notify,
+            delete_release: tokio::sync::Notify,
+        }
+        impl WafBlockSink for BarrierSink {
+            fn name(&self) -> &'static str {
+                "barrier"
+            }
+            fn upsert_block<'a>(
+                &'a self,
+                _s: &'a str,
+                _e: u64,
+            ) -> SinkFuture<'a, Result<(), SinkError>> {
+                self.upserts.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async { Ok(()) })
+            }
+            fn delete_blocks<'a>(
+                &'a self,
+                _s: &'a [String],
+            ) -> SinkFuture<'a, Result<(), SinkError>> {
+                Box::pin(async move {
+                    self.delete_started.notify_one();
+                    self.delete_release.notified().await;
+                    Ok(())
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let remote = Arc::new(BarrierSink::default());
+        let coord = Arc::new(BlockCoordinator::new(
+            dir.path(),
+            Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap()),
+            Some(Arc::clone(&remote) as Arc<dyn WafBlockSink>),
+            10,
+        ));
+        // Hold remote_io via an unrelated unblock so both concurrent block_source calls
+        // deterministically pass the fast-path active_expiry check before either enters remote_io.
+        let hold = {
+            let c = Arc::clone(&coord);
+            tokio::spawn(async move { c.unblock_source("203.0.113.99").await.unwrap() })
+        };
+        tokio::time::timeout(Duration::from_secs(3), remote.delete_started.notified())
+            .await
+            .unwrap();
+        let first = {
+            let c = Arc::clone(&coord);
+            tokio::spawn(async move { c.block_source("203.0.113.50", 60).await.unwrap() })
+        };
+        let second = {
+            let c = Arc::clone(&coord);
+            tokio::spawn(async move { c.block_source("203.0.113.50", 600).await.unwrap() })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!first.is_finished() && !second.is_finished());
+        remote.delete_release.notify_one();
+        hold.await.unwrap();
+        let exp1 = first.await.unwrap();
+        let exp2 = second.await.unwrap();
+        assert_eq!(remote.upserts.load(Ordering::SeqCst), 1);
+        assert_eq!(exp2, exp1);
+        assert!(exp1 > 0);
+        assert_eq!(
+            coord.local().active_expiry("203.0.113.50", now_secs()),
+            Some(exp1)
+        );
     }
 }
