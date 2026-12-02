@@ -623,9 +623,7 @@ enum S3Body {
     Bytes(Vec<u8>),
     File {
         file: fs::File,
-        stat_file: fs::File,
         len: u64,
-        expected_stamp: EntryStamp,
         expected_md5: [u8; 16],
     },
 }
@@ -674,18 +672,8 @@ impl PreparedReply {
     }
 }
 
-fn verify_fd_stamp(stat_file: &fs::File, expected: EntryStamp) -> io::Result<()> {
-    let cur = stat_file.metadata().map(|m| stamp_from_meta(&m))?;
-    if cur != expected {
-        return Err(io::Error::other("object modified during stream"));
-    }
-    Ok(())
-}
-
 struct FileChunkStream {
     file: tokio::fs::File,
-    stat_file: fs::File,
-    expected_stamp: EntryStamp,
     expected_md5: [u8; 16],
     hasher: Md5,
     remaining: u64,
@@ -693,17 +681,9 @@ struct FileChunkStream {
 }
 
 impl FileChunkStream {
-    fn new(
-        file: tokio::fs::File,
-        stat_file: fs::File,
-        len: u64,
-        expected_stamp: EntryStamp,
-        expected_md5: [u8; 16],
-    ) -> Self {
+    fn new(file: tokio::fs::File, len: u64, expected_md5: [u8; 16]) -> Self {
         Self {
             file,
-            stat_file,
-            expected_stamp,
             expected_md5,
             hasher: Md5::new(),
             remaining: len,
@@ -722,8 +702,6 @@ impl Stream for FileChunkStream {
         let to_read = self.remaining.min(STREAM_CHUNK_BYTES as u64) as usize;
         let Self {
             file,
-            stat_file,
-            expected_stamp,
             expected_md5,
             hasher,
             remaining,
@@ -740,26 +718,14 @@ impl Stream for FileChunkStream {
                 let filled = read_buf.filled();
                 if filled.is_empty() {
                     *remaining = 0;
-                    if let Err(e) = verify_fd_stamp(stat_file, *expected_stamp) {
-                        return Poll::Ready(Some(Err(e)));
-                    }
                     return Poll::Ready(Some(Err(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
                         "object truncated during stream",
                     ))));
                 }
-                if filled.len() < to_read
-                    && let Err(e) = verify_fd_stamp(stat_file, *expected_stamp)
-                {
-                    *remaining = 0;
-                    return Poll::Ready(Some(Err(e)));
-                }
                 hasher.update(filled);
                 *remaining -= filled.len() as u64;
                 if *remaining == 0 {
-                    if let Err(e) = verify_fd_stamp(stat_file, *expected_stamp) {
-                        return Poll::Ready(Some(Err(e)));
-                    }
                     let actual: [u8; 16] = hasher.finalize_reset().into();
                     if actual != *expected_md5 {
                         return Poll::Ready(Some(Err(io::Error::other(
@@ -827,25 +793,19 @@ fn object_reply(
         let size = data.len() as u64;
         (size, hex::encode(digest), S3Body::Bytes(data))
     } else {
-        let stamp_before = stamp_from_meta(&meta);
-        let Some((_, _, digest, was_read)) = hash_opened_file(&canon_file, &mut file, &meta) else {
+        let Some((_, len, digest, was_read)) = hash_opened_file(&canon_file, &mut file, &meta)
+        else {
             return no_such_key(src);
         };
         if was_read && file.seek(SeekFrom::Start(0)).is_err() {
             return no_such_key(src);
         }
-        let Ok(stat_file) = file.try_clone() else {
-            return no_such_key(src);
-        };
-        let len = stamp_before.len;
         (
             len,
             hex::encode(digest),
             S3Body::File {
                 file,
-                stat_file,
                 len,
-                expected_stamp: stamp_before,
                 expected_md5: digest,
             },
         )
@@ -1083,15 +1043,11 @@ async fn handle_axum(State(cfg): State<Arc<S3Config>>, req: Request<Body>) -> Re
         S3Body::Bytes(b) => Body::from(b),
         S3Body::File {
             file,
-            stat_file,
             len,
-            expected_stamp,
             expected_md5,
         } => Body::from_stream(FileChunkStream::new(
             tokio::fs::File::from_std(file),
-            stat_file,
             len,
-            expected_stamp,
             expected_md5,
         )),
     };

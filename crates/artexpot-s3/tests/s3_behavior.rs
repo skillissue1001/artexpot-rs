@@ -557,3 +557,176 @@ async fn large_get_through_live_router_aborts_on_in_place_rewrite_and_matches_wh
         "expected at least one aborted/incomplete live stream during concurrent rewrite"
     );
 }
+
+async fn get_streamed_with_midstream_hook<F>(
+    cfg: S3Config,
+    path: &str,
+    trigger_after_bytes: usize,
+    hook: F,
+) -> (StatusCode, Option<u64>, Option<String>, u64, String)
+where
+    F: FnOnce(),
+{
+    let srv_sock = tokio::net::TcpSocket::new_v4().unwrap();
+    srv_sock.set_reuseaddr(true).unwrap();
+    let _ = srv_sock.set_send_buffer_size(4096);
+    srv_sock.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let listener = srv_sock.listen(16).unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = router(Arc::new(cfg));
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(
+            listener,
+            app.into_make_service_with_connect_info::<SocketAddr>(),
+        )
+        .await;
+    });
+
+    let cli_sock = tokio::net::TcpSocket::new_v4().unwrap();
+    let _ = cli_sock.set_recv_buffer_size(4096);
+    let mut sock = cli_sock.connect(addr).await.unwrap();
+    let req = format!(
+        "GET {path} HTTP/1.1\r\n\
+         Host: localhost\r\n\
+         Authorization: AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE123/20261201/us-east-1/s3/aws4_request\r\n\
+         Connection: close\r\n\r\n"
+    );
+    sock.write_all(req.as_bytes()).await.unwrap();
+    sock.flush().await.unwrap();
+
+    let mut head_buf = Vec::new();
+    let mut chunk = vec![0u8; 16 * 1024];
+    let mut body_hasher = Md5::new();
+    let mut body_bytes = 0u64;
+    let mut header_end = None;
+    let mut pending_hook = Some(hook);
+    loop {
+        let n = match sock.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        if header_end.is_none() {
+            head_buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = head_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = Some(pos);
+                let tail = &head_buf[pos + 4..];
+                body_hasher.update(tail);
+                body_bytes += tail.len() as u64;
+            }
+        } else {
+            body_hasher.update(&chunk[..n]);
+            body_bytes += n as u64;
+        }
+        if body_bytes as usize >= trigger_after_bytes
+            && let Some(f) = pending_hook.take()
+        {
+            f();
+        }
+    }
+    srv.abort();
+    assert!(
+        pending_hook.is_none(),
+        "mid-stream hook never fired (body_bytes={body_bytes})"
+    );
+
+    let pos = header_end.expect("response must include HTTP headers");
+    let head_str = String::from_utf8_lossy(&head_buf[..pos]);
+    let code: u16 = head_str
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    let status = StatusCode::from_u16(code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let content_length = head_str.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("content-length")
+            .then(|| v.trim().parse::<u64>().ok())?
+    });
+    let etag = head_str.lines().find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.eq_ignore_ascii_case("etag")
+            .then(|| v.trim().trim_matches('"').to_string())
+    });
+    (
+        status,
+        content_length,
+        etag,
+        body_bytes,
+        hex::encode(body_hasher.finalize()),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_get_completes_when_object_chmodded_mid_stream() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("buckets");
+    fs::create_dir_all(root.join("backups")).unwrap();
+    let obj_path = root.join("backups/chmod-2m.bin");
+    let len = 2 << 20;
+    let payload: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+    fs::write(&obj_path, &payload).unwrap();
+    let expected_md5 = md5_hex(&payload);
+
+    let (cfg, _) = sample_cfg(root);
+    let obj_for_hook = obj_path.clone();
+    let (status, cl, etag, body_bytes, body_md5) =
+        get_streamed_with_midstream_hook(cfg, "/backups/chmod-2m.bin", 64 * 1024, move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fs::set_permissions(&obj_for_hook, fs::Permissions::from_mode(0o640)).unwrap();
+        })
+        .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cl, Some(len as u64));
+    assert_eq!(
+        body_bytes, len as u64,
+        "2 MiB download aborted on mid-stream chmod (received {body_bytes}/{len} bytes)"
+    );
+    assert_eq!(etag.as_deref(), Some(expected_md5.as_str()));
+    assert_eq!(body_md5, expected_md5);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn large_get_completes_when_object_replaced_by_rename_mid_stream() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("buckets");
+    fs::create_dir_all(root.join("backups")).unwrap();
+    let obj_path = root.join("backups/rename-2m.bin");
+    let tmp_path = root.join("backups/.rename-2m.bin.tmp");
+    let len = 2 << 20;
+    let payload: Vec<u8> = (0..len).map(|i| ((i * 7) % 251) as u8).collect();
+    fs::write(&obj_path, &payload).unwrap();
+    let expected_md5 = md5_hex(&payload);
+
+    let (cfg, h) = sample_cfg(root);
+    let obj_for_hook = obj_path.clone();
+    let tmp_for_hook = tmp_path.clone();
+    let (status, cl, etag, body_bytes, body_md5) = get_streamed_with_midstream_hook(
+        cfg.clone(),
+        "/backups/rename-2m.bin",
+        64 * 1024,
+        move || {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            fs::write(&tmp_for_hook, b"replaced-version").unwrap();
+            fs::rename(&tmp_for_hook, &obj_for_hook).unwrap();
+        },
+    )
+    .await;
+
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(cl, Some(len as u64));
+    assert_eq!(
+        body_bytes, len as u64,
+        "2 MiB download aborted on mid-stream atomic rename (received {body_bytes}/{len} bytes)"
+    );
+    assert_eq!(etag.as_deref(), Some(expected_md5.as_str()));
+    assert_eq!(body_md5, expected_md5);
+
+    // Subsequent GET sees the newly renamed version.
+    let next = handle_s3(&cfg, &Method::GET, "/backups/rename-2m.bin", "", &h);
+    assert_eq!(next.status, StatusCode::OK);
+    assert_eq!(next.body, b"replaced-version");
+}
