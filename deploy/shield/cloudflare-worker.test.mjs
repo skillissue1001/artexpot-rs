@@ -713,3 +713,95 @@ test("beacon forwards bounded raw bytes unchanged without UTF-8 expansion", asyn
     assert.equal(Buffer.compare(forwarded, expected), 0, `${label}: forwarded bytes mutated`);
   }
 });
+
+async function subtleEdgeSignatureOracle(secret, ts, nonce, method, path, clientIp, verifiedBot) {
+  const enc = new TextEncoder();
+  const key = await globalThis.crypto.subtle.importKey(
+    "raw",
+    enc.encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"]
+  );
+  const payload = `${ts}.${nonce}.${method.toUpperCase()}.${path}.${clientIp}.${verifiedBot ? "1" : "0"}`;
+  const mac = new Uint8Array(await globalThis.crypto.subtle.sign("HMAC", key, enc.encode(payload)));
+  const hex = Array.from(mac, (b) => b.toString(16).padStart(2, "0")).join("");
+  return `sha256=${hex}`;
+}
+
+test("computeEdgeSignature is bit-exact against crypto.subtle across secret sizes, UTF-8, and padding boundaries", async () => {
+  const secrets = [
+    "abc",
+    "s".repeat(32),
+    "k".repeat(63),
+    "x".repeat(64),
+    "y".repeat(65),
+    "z".repeat(100),
+    "clé-secrète-🔐-秘密",
+    "ü".repeat(40),
+  ];
+  const payloads = [
+    ["1764547200", "00112233445566778899aabbccddeeff", "GET", "", "127.0.0.1", false],
+    ["1764547200", "deadbeef01020304", "get", "/.env", "203.0.113.42", true],
+    ["0", "a", "", "/a".repeat(20), "1.1.1.1", false],
+    ["1", "b", "post", "/" + "p".repeat(44), "1.1.1.1", false],
+    ["1", "b", "post", "/" + "p".repeat(45), "1.1.1.1", false],
+    ["1", "b", "post", "/" + "p".repeat(52), "1.1.1.1", false],
+    ["1", "b", "post", "/" + "p".repeat(53), "1.1.1.1", false],
+    ["1", "b", "HEAD", "/données/café/🔐", "2001:db8::1", true],
+    ["1764547200", "deadbeef01020304deadbeef01020304", "GET", "/" + "q".repeat(460), "203.0.113.42", false],
+    ["1764547200", "deadbeef01020304deadbeef01020304", "GET", "/" + "q".repeat(461), "203.0.113.42", false],
+    ["1764547200", "deadbeef01020304deadbeef01020304", "GET", "/" + "r".repeat(900), "203.0.113.42", true],
+  ];
+  for (const secret of secrets) {
+    for (const [ts, nonce, method, path, ip, bot] of payloads) {
+      const actual = await computeEdgeSignature(secret, ts, nonce, method, path, ip, bot);
+      const expected = await subtleEdgeSignatureOracle(secret, ts, nonce, method, path, ip, bot);
+      assert.equal(actual, expected, `mismatch for secretLen=${secret.length} pathLen=${path.length}`);
+    }
+  }
+  for (let i = 0; i < 24; i += 1) {
+    const secret = `evict-secret-${i}-${"a".repeat(i * 4)}`;
+    const actual = await computeEdgeSignature(secret, "1764547200", "0123456789abcdef", "GET", "/.env", "198.51.100.1", false);
+    const expected = await subtleEdgeSignatureOracle(secret, "1764547200", "0123456789abcdef", "GET", "/.env", "198.51.100.1", false);
+    assert.equal(actual, expected, `eviction mismatch at secret #${i}`);
+  }
+});
+
+test("generateNonce pool produces unique 32-char hex across multiple 4096-byte refills", () => {
+  const seen = new Set();
+  for (let i = 0; i < 600; i += 1) {
+    const n = generateNonce();
+    assert.match(n, /^[0-9a-f]{32}$/);
+    assert.equal(seen.has(n), false, `duplicate nonce at ${i}`);
+    seen.add(n);
+  }
+});
+
+test("wire URL fast-path matches new URL on trailing slash, uppercase origin, prefix origin, and special chars", async () => {
+  const secret = "wire-fastpath-secret";
+  const cases = [
+    ["https://shield.internal/", "https://site.example/.env", "https://shield.internal/.env", "/.env"],
+    ["https://SHIELD.INTERNAL", "https://site.example/.env", "https://shield.internal/.env", "/.env"],
+    ["https://shield.internal/sub", "https://site.example/.env", "https://shield.internal/sub/.env", "/sub/.env"],
+    ["https://shield.internal", "https://site.example/__shield/j/a^b", "https://shield.internal/__shield/j/a%5Eb", "/__shield/j/a%5Eb"],
+  ];
+  for (const [origin, reqUrl, expectedHref, expectedPath] of cases) {
+    let captured = null;
+    const req = { method: "GET", url: reqUrl, headers: new Headers({ "cf-connecting-ip": "203.0.113.9" }) };
+    const resp = await handleRequest(
+      req,
+      { SHIELD_ORIGIN: origin, SHIELD_EDGE_SECRET: secret },
+      async (url, init) => {
+        captured = { url, headers: init.headers };
+        return new Response("ok", { status: 200 });
+      }
+    );
+    assert.equal(resp.status, 200);
+    assert.equal(captured.url, expectedHref);
+    const ts = captured.headers.get("x-shield-edge-ts");
+    const nonce = captured.headers.get("x-shield-nonce");
+    const expectedSig = await subtleEdgeSignatureOracle(secret, ts, nonce, "GET", expectedPath, "203.0.113.9", false);
+    assert.equal(captured.headers.get("x-shield-edge-sig"), expectedSig);
+  }
+});
