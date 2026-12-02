@@ -15,7 +15,7 @@ concurrency:
 jobs:
   formal-verification:
     name: Formal Verification (TLA+ / everystate)
-    runs-on: ubuntu-latest
+    runs-on: boat-small
     steps:
       - uses: actions/checkout@v7
 
@@ -34,7 +34,7 @@ jobs:
 
   rust-and-conformance:
     name: Rust Clippy, Tests & Live Trace Conformance
-    runs-on: ubuntu-latest
+    runs-on: boat-large
     steps:
       - uses: actions/checkout@v7
 
@@ -65,7 +65,7 @@ jobs:
 
   cargo-audit:
     name: Dependency Security Audit (cargo-audit)
-    runs-on: ubuntu-latest
+    runs-on: boat-small
     steps:
       - uses: actions/checkout@v7
 
@@ -76,7 +76,7 @@ jobs:
 
   docker-stack:
     name: Docker Build, Live Stack & Edge Adapter Smoke Tests
-    runs-on: ubuntu-latest
+    runs-on: boat-large
     env:
       ARTEXPOT_PROBE_HOLD_SECS: "1"
       ARTEXPOT_PASSIVE_LINGER_SECS: "1"
