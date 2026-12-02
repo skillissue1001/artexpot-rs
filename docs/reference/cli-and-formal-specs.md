@@ -38,18 +38,19 @@ This reference lists all `artexpot-ctl` subcommands and flags (`crates/artexpot-
 
 ## TLA+ Specifications and Regressions (`specs/verify.sh`)
 
-`specs/` contains 6 TLA+ specifications and 19 `.cfg` model checks executed by `sh specs/verify.sh` using `everystate`:
+`specs/` contains 7 TLA+ specifications and 23 `.cfg` model checks executed by `sh specs/verify.sh` using `everystate`:
 
-### Fixed `artexpot-rs` Designs (6 `PASS` Verdicts)
+### Fixed `artexpot-rs` Designs (7 `PASS` Verdicts)
 
 | Configuration | Specification | Scope |
 | --- | --- | --- |
 | `SessionServerFixed.cfg` | `specs/SessionServer.tla` | Atomic session temp-file naming, `flock` task queue delivery, write-once results |
-| `CanaryHandshakeFixed.cfg` | `specs/CanaryHandshake.tla` | Cross-process `flock` canary registration, generation monotonicity, replay log |
+| `CanaryHandshakeFixed.cfg` | `specs/CanaryHandshake.tla` | Cross-process `flock` canary registration, generation monotonicity, replay log, `NoExpiredAccepted` |
 | `TlsListenerFixed.cfg` | `specs/TlsListener.tla` | Disk-persisted hello replay cache and guarded transcript close-once semantics |
 | `ShieldPolicyFixed.cfg` | `specs/ShieldPolicy.tla` | Observe-by-default safety, two-step decoy-lead confirmation, `LastKnownGoodConfig` |
 | `ShieldBudgetAndSessionFixed.cfg` | `specs/ShieldBudgetAndSession.tla` | Per-source RPM budget, bounded session cardinality, single-use edge nonces, `policy_gen` ordering |
-| `WafBlockSinkFixed.cfg` | `specs/WafBlockSink.tla` | Bounded block TTLs, durable pending-delete reconciliation, fail-open on sink outage |
+| `WafBlockSinkFixed.cfg` | `specs/WafBlockSink.tla` | Bounded block TTLs, durable pending-delete reconciliation, fail-open on sink outage, write budget with one write kept for pause (`PauseAlwaysEnabled`) |
+| `ShieldTrustAndNonceFixed.cfg` | `specs/ShieldTrustAndNonce.tla` | Edge-vs-beacon nonce isolation, observe-mode `ext_authz` non-blocking, S3 bridge replay/binding safety, restart remote-block reconciliation |
 
 ### Upstream `NebuSec/ArtexPot@45e6add` Bug Regressions (6 Expected `FAIL*` Exit 12 Verdicts)
 
@@ -62,7 +63,7 @@ This reference lists all `artexpot-ctl` subcommands and flags (`crates/artexpot-
 | `TlsListenerBuggy.cfg` | `specs/TlsListener.tla` | `HelloAcceptedAtMostOnce` |
 | `TlsListenerBuggyClose.cfg` | `specs/TlsListener.tla` | `NoWriteAfterClose` |
 
-### `artexpot-shield` Failure-Mode Regressions (7 Expected `FAIL*` Exit 12 Verdicts)
+### `artexpot-shield` Failure-Mode Regressions (10 Expected `FAIL*` Exit 12 Verdicts)
 
 | Configuration | Specification | Violated Invariant |
 | --- | --- | --- |
@@ -73,6 +74,29 @@ This reference lists all `artexpot-ctl` subcommands and flags (`crates/artexpot-
 | `ShieldBudgetBuggyNonce.cfg` | `specs/ShieldBudgetAndSession.tla` | `EdgeNonceAcceptedAtMostOnce` |
 | `WafBlockSinkBuggyStaleBlock.cfg` | `specs/WafBlockSink.tla` | `WafBlockBoundedTTL` |
 | `WafBlockSinkBuggyFailClosed.cfg` | `specs/WafBlockSink.tla` | `FailOpenOnAdapterOrWafFailure` |
+| `ShieldTrustAndNonceBuggyBeacon.cfg` | `specs/ShieldTrustAndNonce.tla` | `EdgeNonceNotEvictedByBeacon` |
+| `ShieldTrustAndNonceBuggyObserve.cfg` | `specs/ShieldTrustAndNonce.tla` | `ObserveNeverBlocksAuthz` |
+| `ShieldTrustAndNonceBuggyS3Replay.cfg` | `specs/ShieldTrustAndNonce.tla` | `S3BridgeReplayAndBindingSafe` |
+
+## Regression Test Suites
+
+- **Rust bug-fix property suite**: `crates/artexpot-regress` (`publish = false`, tests-only crate) contains property tests, one file per historical bug fix. Build workspace binaries first so binary-spawning tests locate them:
+
+```sh
+cargo build --bins && cargo test -p artexpot-regress
+```
+
+- **Edge-adapter bug-fix property suite**: `deploy/shield/regress-history.test.mjs` covers historical Cloudflare Worker, Nginx, and Caddy bugs:
+
+```sh
+node --test deploy/shield/regress-history.test.mjs
+```
+
+- **Model-based path tests**: `crates/artexpot-shield/tests/mbt_waf_block_sink.rs` and `mbt_shield_trust.rs` replay every arrow of the `WafBlockSink` and `ShieldTrustAndNonce` state graphs (paths in `crates/artexpot-shield/tests/mbt/*.json`, generated from the TLA+ models) against the real crate APIs. After every step they compare the code's visible state with the model, and they check that every action the model refuses changes nothing:
+
+```sh
+cargo test -p artexpot-shield --test mbt_waf_block_sink --test mbt_shield_trust
+```
 
 ## GitHub Actions CI Checks (`.github/workflows/ci.yml`)
 

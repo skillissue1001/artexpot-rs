@@ -4,7 +4,7 @@ This reference lists the Cargo workspace crates, runtime binaries, command-line 
 
 ## Workspace Crates
 
-`Cargo.toml` defines six workspace members:
+`Cargo.toml` defines seven workspace members:
 
 | Crate | Path | Type | Responsibility |
 | --- | --- | --- | --- |
@@ -14,6 +14,7 @@ This reference lists the Cargo workspace crates, runtime binaries, command-line 
 | `artexpot-server` | `crates/artexpot-server` | Library + Binary | HTTP callback sink and authenticated v2 session server |
 | `artexpot-listener` | `crates/artexpot-listener` | Library + Binary | Passive TLS 1.2+ probe-capture tarpit, 57-byte HMAC hello verifier, `ReplayCache` (`seen_hellos.log`), and `GuardedTranscript` |
 | `artexpot-ctl` | `crates/artexpot-ctl` | Binary | Operator CLI for v2 state management, canary registration, loopback self-tests, and `artexpot-shield` administration |
+| `artexpot-regress` | `crates/artexpot-regress` | Library (`publish = false`) | Tests-only crate with property tests, one file per historical bug fix; see [Regression Test Suites](cli-and-formal-specs.md#regression-test-suites) |
 
 ## Runtime Binaries and CLI Flags
 
@@ -35,7 +36,7 @@ All five binaries are compiled as multi-stage targets in `Dockerfile` (UID/GID `
 | `--listen` | `ARTEXPOT_SHIELD_LISTEN` | `127.0.0.1:18070` | Edge HTTP bind address (`/internal/shield/check` plus sensor, beacon, and decoy routes when `--internal-listen` is set) |
 | `--internal-listen` | `ARTEXPOT_SHIELD_INTERNAL_LISTEN` | None | Optional dedicated internal/admin bind address (`/internal/shield/status`, `/internal/shield/s3-canary-hit`, `/metrics`) |
 | `--internal-token-file` | `ARTEXPOT_SHIELD_INTERNAL_TOKEN_FILE` | None | Optional `0o600` regular file containing the constant-time Bearer token for internal status and metrics |
-| `--state-dir` | `ARTEXPOT_SHIELD_STATE` | `/var/lib/artexpot-shield` | Compartmented Shield state directory (`shield.json`, `policy.json`, `blocks.json`, `seen_nonces.log`, `shield_events.jsonl`, `.shield.lock`) |
+| `--state-dir` | `ARTEXPOT_SHIELD_STATE` | `/var/lib/artexpot-shield` | Compartmented Shield state directory (`shield.json`, `policy.json`, `blocks.json`, `seen_nonces.log`, `s3_bridge_nonces.log`, `shield_events.jsonl`, `.shield.lock`) |
 | `--config` | `ARTEXPOT_SHIELD_CONFIG` | `<state_dir>/shield.json` | Explicit path to `shield.json` configuration file |
 | `--canary-key-file` | `ARTEXPOT_SHIELD_CANARY_KEY` | `/run/artexpot-canary/s3_canary.key` | Dedicated 32-byte hex-encoded HMAC key for S3 canary minting and S3-to-Shield bridge verification |
 
@@ -48,7 +49,9 @@ All five binaries are compiled as multi-stage targets in `Dockerfile` (UID/GID `
 | `--creds-json` | None | Required | JSON map of static decoy access keys (`./deploy/s3/creds.json` in Compose) |
 | `--log` | None | `/state/s3_access.jsonl` | Path to rotated JSONL access log (`/var/log/artexpot-s3/s3_access.jsonl` in Compose) |
 | `--shield-canary-key-file` | `ARTEXPOT_S3_SHIELD_CANARY_KEY_FILE` | None | Optional read-only path to `s3_canary.key` for stateless `shield_hmac:<tag>` verification |
-| `--shield-notify-url` | `ARTEXPOT_S3_SHIELD_NOTIFY_URL` | None | Optional internal URL for signed S3 canary hit notifications (`http://artexpot-shield:18071/internal/shield/s3-canary-hit` in Compose) |
+| `--shield-notify-url` | `ARTEXPOT_S3_SHIELD_NOTIFY_URL` | None | Optional internal `http://` or `https://` URL (IPv4, hostname, or IPv6 literal host) for signed S3 canary hit notifications (`http://artexpot-shield:18071/internal/shield/s3-canary-hit` in Compose) |
+
+`HEAD` replies return an empty body and include `Content-Length` on every reply (objects, listings, and errors). Symlinked bucket directories return `NoSuchBucket`, and XML responses drop characters forbidden in XML 1.0. For the signed bridge payload sent to `--shield-notify-url`, see [S3-to-Shield Bridge HMAC](shield-http-and-config.md#s3-to-shield-bridge-hmac-post-internalshields3-canary-hit).
 
 ### `artexpot-listener`
 
@@ -59,6 +62,9 @@ All five binaries are compiled as multi-stage targets in `Dockerfile` (UID/GID `
 | `--log-dir` | None | `/var/log/artexpot-listener` | Log directory holding `seen_hellos.log` (120-second replay window) and `sessions.jsonl` |
 | `--probe-hold-secs` | None | `20` (`30` in `compose.yaml`) | Hold duration in seconds for unauthenticated probe connections |
 | `--passive-linger-secs` | None | `30` | Passive linger duration in seconds for authenticated sessions |
+| `--max-conns` | None | `512` | Maximum concurrent TLS connections (`DEFAULT_MAX_CONNS`); excess connections are closed at once |
+
+`link.token` is read only when it is a regular, non-symlink file with owner-only `0o600` permissions. Accepted and probe sessions receive an identifier formatted as `<UTC>-<16-hex>` with a 64-bit random suffix.
 
 ### `artexpot-ctl`
 

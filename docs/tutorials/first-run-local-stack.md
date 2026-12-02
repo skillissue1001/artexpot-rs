@@ -119,7 +119,7 @@ Run the TLA+ verification script from the repository root:
 sh specs/verify.sh
 ```
 
-Wait for all 19 checks across the 6 TLA+ models to finish and confirm the final line prints `All formal verification checks matched expected verdicts.`
+Wait for all 23 checks across the 7 TLA+ models to finish and confirm the final line prints `All formal verification checks matched expected verdicts.`
 
 ## Step 6: Shut Down the Lab Stack
 
