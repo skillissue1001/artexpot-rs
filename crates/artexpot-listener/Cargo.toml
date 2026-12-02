@@ -8,15 +8,11 @@ license-file.workspace = true
 artexpot-proto = { path = "../artexpot-proto" }
 clap.workspace = true
 hex.workspace = true
-hmac.workspace = true
 ipnet.workspace = true
 rand.workspace = true
 rcgen.workspace = true
 rustls.workspace = true
-serde.workspace = true
 serde_json.workspace = true
-sha2.workspace = true
-subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true

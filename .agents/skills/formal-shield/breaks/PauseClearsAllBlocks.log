@@ -1,0 +1,100 @@
+INVARIANT: PauseClearsAllBlocks
+FILE: crates/artexpot-shield/src/sink.rs
+TEST: cargo test -p artexpot-shield -- --exact sink::tests::remote_blocks_persist_across_restart_and_pause_from_disk_journals_deletes
+FIND_MATCHES: 1
+UNMUTATED_RC: 0
+UNMUTATED_VERDICT: PASS
+MUTANT_RC: 101
+MUTANT_VERDICT: FAIL
+ELAPSED_SECS: 8.39
+
+=== FIND ===
+        for k in self.remote_blocks.keys() {
+            if self.pending_deletes.insert(k.clone()) {
+                added = true;
+            }
+            keys.insert(k.clone());
+        }
+
+
+=== REPLACE ===
+        let _ = &mut added;
+
+
+=== UNMUTATED OUTPUT ===
+   Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.49s
+     Running unittests src/lib.rs (/target/debug/build/artexpot-shield/d09508e38bdd4c8a/out/artexpot_shield-d09508e38bdd4c8a)
+
+running 1 test
+test sink::tests::remote_blocks_persist_across_restart_and_pause_from_disk_journals_deletes ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.02s
+
+     Running unittests src/main.rs (/target/debug/build/artexpot-shield/59ad57824c68a64e/out/artexpot_shield-59ad57824c68a64e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/a058295c1fd05cff/out/mbt_shield_trust-a058295c1fd05cff)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests/mbt_waf_block_sink.rs (/target/debug/build/artexpot-shield/4906b0891eb8111e/out/mbt_waf_block_sink-4906b0891eb8111e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests/waf_runtime_contracts.rs (/target/debug/build/artexpot-shield/7ecc747ffc52f7be/out/waf_runtime_contracts-7ecc747ffc52f7be)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+
+   Doc-tests artexpot_shield
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== MUTANT OUTPUT ===
+   Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
+warning: variable does not need to be mutable
+   --> crates/artexpot-shield/src/sink.rs:633:13
+    |
+633 |         let mut keys: BTreeSet<String> = self.pending_deletes.clone();
+    |             ----^^^^
+    |             |
+    |             help: remove this `mut`
+    |
+    = note: `#[warn(unused_mut)]` (part of `#[warn(unused)]`) on by default
+
+warning: `artexpot-shield` (lib) generated 1 warning (run `cargo fix --lib -p artexpot-shield` to apply 1 suggestion)
+warning: `artexpot-shield` (lib test) generated 1 warning (1 duplicate)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.80s
+     Running unittests src/lib.rs (/target/debug/build/artexpot-shield/d09508e38bdd4c8a/out/artexpot_shield-d09508e38bdd4c8a)
+
+running 1 test
+test sink::tests::remote_blocks_persist_across_restart_and_pause_from_disk_journals_deletes ... FAILED
+
+failures:
+
+---- sink::tests::remote_blocks_persist_across_restart_and_pause_from_disk_journals_deletes stdout ----
+
+thread 'sink::tests::remote_blocks_persist_across_restart_and_pause_from_disk_journals_deletes' (1406) panicked at crates/artexpot-shield/src/sink.rs:1302:9:
+assertion `left == right` failed
+  left: []
+ right: ["203.0.113.88"]
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sink::tests::remote_blocks_persist_across_restart_and_pause_from_disk_journals_deletes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p artexpot-shield --lib`

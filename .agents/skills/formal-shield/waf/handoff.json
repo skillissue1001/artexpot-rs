@@ -1,0 +1,31 @@
+{
+  "codeSha": "5eb919da3e9d6cc88cd6aac3891fe53bae7f6ff5",
+  "artifacts": {
+    "spec": {
+      "path": "specs/WafBlockSink.tla",
+      "sha256": "62e4917280dd53d63be8eb3858f8ee4010979a66925c8c63b8ccd019e7bf5184"
+    },
+    "config": {
+      "path": "specs/WafBlockSinkFixed.cfg",
+      "sha256": "159fa1155bde898b4fc5e85ce7f3dc6d0f97834708db6c1a4ea6aa7b285bc670"
+    },
+    "view": {
+      "path": ".agents/skills/formal-shield/waf/view.ts",
+      "sha256": "0dbd4b81feca421697b2f59b940a43cc01d4e9b4ec05e774c49d2a7f0668f665"
+    },
+    "report": {
+      "path": ".agents/skills/formal-shield/waf/report.md",
+      "sha256": "9b623724c72f7b2015d2c8aad812a9f7f39fcebedbd4a3ff38688809b0c4844c"
+    }
+  },
+  "invariants": {
+    "TypeOK": "Every model variable stays inside its declared range.",
+    "FailOpenOnAdapterOrWafFailure": "A WAF or adapter failure never makes Shield block traffic it would otherwise let through.",
+    "WafBlockBoundedTTL": "Every block ends on time; a remote block outlives its time only while the WAF is down and its delete is queued.",
+    "PauseClearsAllBlocks": "While Shield is paused there is no local block, and no remote block while the WAF is healthy.",
+    "BoundedWafApiWrites": "Shield never makes more WAF writes in one minute than the configured budget.",
+    "NoUnmanagedWafMutation": "Shield never changes a WAF rule it did not create.",
+    "PauseAlwaysEnabled": "Whenever Shield is not paused, the operator can pause it."
+  },
+  "replays": []
+}

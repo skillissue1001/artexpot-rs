@@ -1,5 +1,4 @@
-//! Mode 1 async `<script>` Watch sensor with deterministic `sha384-...` SRI
-//! and paired synthetic `.js.map` honey source map.
+//! Mode 1 async `<script>` Watch sensor with SHA-384 SRI and honey `.js.map`.
 
 use crate::config::ShieldConfig;
 use base64::Engine;
@@ -17,70 +16,42 @@ pub struct SensorAssets {
 }
 
 impl SensorAssets {
-    /// Build deterministic Mode 1 Watch sensor assets for the active config.
-    ///
-    /// The script runs asynchronously off the critical page-load path, collects
-    /// passive telemetry without ever blocking on bare `navigator.webdriver`,
-    /// and advertises a paired synthetic `.js.map` honey source map.
     pub fn build(cfg: &ShieldConfig) -> Self {
         let js_body = format!(
-            concat!(
-                "/* artexpot-shield watch sensor v1 (passive, privacy-preserving, non-blocking) */\n",
-                "(function(){{\n",
-                "  try {{\n",
-                "    if (navigator && navigator.webdriver === true) {{\n",
-                "      fetch(\"{beacon}\", {{\n",
-                "        method: \"POST\",\n",
-                "        credentials: \"omit\",\n",
-                "        referrerPolicy: \"no-referrer\",\n",
-                "        keepalive: true,\n",
-                "        headers: {{ \"content-type\": \"application/json\" }},\n",
-                "        body: JSON.stringify({{ v: 1, wd: true }})\n",
-                "      }});\n",
-                "    }}\n",
-                "  }} catch (_) {{}}\n",
-                "}})();\n",
-                "//# sourceMappingURL={map}\n"
-            ),
-            beacon = cfg.beacon_path,
-            map = cfg.sensor_map_path
+            "/* artexpot-shield watch sensor v1 (passive, privacy-preserving, non-blocking) */\n\
+             (function(){{\n  try {{\n    if (navigator && navigator.webdriver === true) {{\n\
+             \x20     fetch(\"{}\", {{\n        method: \"POST\",\n        credentials: \"omit\",\n\
+             \x20       referrerPolicy: \"no-referrer\",\n        keepalive: true,\n\
+             \x20       headers: {{ \"content-type\": \"application/json\" }},\n\
+             \x20       body: JSON.stringify({{ v: 1, wd: true }})\n      }});\n    }}\n\
+             \x20 }} catch (_) {{}}\n}})();\n//# sourceMappingURL={}\n",
+            cfg.beacon_path, cfg.sensor_map_path
         );
-
         let js_sri = compute_sri_sha384(js_body.as_bytes());
-
         let honey_lead = format!("{}internal/config-manifest.json", cfg.journey_prefix);
         let map_json = json!({
             "version": 3,
             "file": cfg.sensor_path.rsplit('/').next().unwrap_or("watch.js"),
             "sourceRoot": "",
-            "sources": [
-                format!("{}src/bootstrap.ts", cfg.journey_prefix)
-            ],
+            "sources": [format!("{}src/bootstrap.ts", cfg.journey_prefix)],
             "names": ["shieldBootstrap", "manifestEndpoint"],
             "mappings": "AAAA,IAAIA,eAAe,CAAC",
-            "sourcesContent": [
-                format!(
-                    "// Synthetic honey source map — zero origin secrets\nexport const manifestEndpoint = \"{honey_lead}\";\n"
-                )
-            ]
+            "sourcesContent": [format!("// Synthetic honey source map — zero origin secrets\nexport const manifestEndpoint = \"{honey_lead}\";\n")]
         });
-        let map_body = serde_json::to_string_pretty(&map_json).expect("valid sourcemap json");
-
         Self {
             js_body,
             js_sri,
-            map_body,
+            map_body: serde_json::to_string_pretty(&map_json).expect("valid sourcemap json"),
             sensor_path: cfg.sensor_path.clone(),
             sensor_map_path: cfg.sensor_map_path.clone(),
         }
     }
 
-    /// Render the copy-pasteable async `<script>` snippet with exact `sha384-...` SRI.
     pub fn script_tag(&self, base_url: Option<&str>) -> String {
-        let src = match base_url {
-            Some(base) => format!("{}{}", base.trim_end_matches('/'), self.sensor_path),
-            None => self.sensor_path.clone(),
-        };
+        let src = base_url.map_or_else(
+            || self.sensor_path.clone(),
+            |b| format!("{}{}", b.trim_end_matches('/'), self.sensor_path),
+        );
         format!(
             "<script async src=\"{src}\" integrity=\"{}\" crossorigin=\"anonymous\" referrerpolicy=\"no-referrer\"></script>",
             self.js_sri
@@ -89,8 +60,7 @@ impl SensorAssets {
 }
 
 pub fn compute_sri_sha384(bytes: &[u8]) -> String {
-    let digest = Sha384::digest(bytes);
-    format!("sha384-{}", B64.encode(digest))
+    format!("sha384-{}", B64.encode(Sha384::digest(bytes)))
 }
 
 #[cfg(test)]
@@ -99,11 +69,14 @@ mod tests {
 
     #[test]
     fn watch_sensor_has_valid_sha384_sri_and_paired_honey_map() {
-        let cfg = ShieldConfig::default();
-        let assets = SensorAssets::build(&cfg);
+        let assets = SensorAssets::build(&ShieldConfig::default());
         assert!(assets.js_sri.starts_with("sha384-"));
         assert_eq!(assets.js_sri, compute_sri_sha384(assets.js_body.as_bytes()));
-        assert!(assets.js_body.contains("sourceMappingURL=/__shield/watch.js.map"));
+        assert!(
+            assets
+                .js_body
+                .contains("sourceMappingURL=/__shield/watch.js.map")
+        );
         assert!(assets.js_body.contains("navigator.webdriver === true"));
         assert!(assets.js_body.contains("credentials: \"omit\""));
         assert!(assets.js_body.contains("referrerPolicy: \"no-referrer\""));
@@ -111,12 +84,18 @@ mod tests {
         assert!(!assets.js_body.contains("sendBeacon"));
         assert!(!assets.js_body.contains("resolvedOptions"));
         assert!(!assets.js_body.contains("screen"));
-        assert!(assets.map_body.contains("/__shield/j/internal/config-manifest.json"));
+        assert!(
+            assets
+                .map_body
+                .contains("/__shield/j/internal/config-manifest.json")
+        );
 
         let tag = assets.script_tag(Some("https://example.com"));
-        assert!(tag.contains("async"));
-        assert!(tag.contains(&assets.js_sri));
-        assert!(tag.contains("crossorigin=\"anonymous\""));
-        assert!(tag.contains("referrerpolicy=\"no-referrer\""));
+        assert!(
+            tag.contains("async")
+                && tag.contains(&assets.js_sri)
+                && tag.contains("crossorigin=\"anonymous\"")
+                && tag.contains("referrerpolicy=\"no-referrer\"")
+        );
     }
 }

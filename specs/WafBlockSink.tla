@@ -63,12 +63,17 @@ BlockSource(s) ==
     /\ localBlocks[s] = 0
     /\ now + BlockTTL <= MaxTime
     /\ IF wafHealthy THEN
-           /\ apiWrites < MaxApiWritesPerWindow
-           /\ localBlocks' = [localBlocks EXCEPT ![s] = now + BlockTTL]
-           /\ remoteBlocks' = [remoteBlocks EXCEPT ![s] = now + BlockTTL]
-           /\ pendingDeletes' = pendingDeletes \ {s}
-           /\ apiWrites' = apiWrites + 1
-           /\ UNCHANGED <<now, wafHealthy, paused, failClosedOccurred, unmanagedMutated>>
+           IF apiWrites + 1 < MaxApiWritesPerWindow THEN
+               /\ localBlocks' = [localBlocks EXCEPT ![s] = now + BlockTTL]
+               /\ remoteBlocks' = [remoteBlocks EXCEPT ![s] = now + BlockTTL]
+               /\ pendingDeletes' = pendingDeletes \ {s}
+               /\ apiWrites' = apiWrites + 1
+               /\ UNCHANGED <<now, wafHealthy, paused, failClosedOccurred, unmanagedMutated>>
+           ELSE
+               (* Rate budget reserved for PauseShield: local bounded block only *)
+               /\ localBlocks' = [localBlocks EXCEPT ![s] = now + BlockTTL]
+               /\ UNCHANGED <<now, wafHealthy, paused, remoteBlocks, pendingDeletes,
+                              apiWrites, failClosedOccurred, unmanagedMutated>>
        ELSE IF FailOpenOnError THEN
            (* Fail open on WAF outage: local bounded block only, never fail-closed *)
            /\ localBlocks' = [localBlocks EXCEPT ![s] = now + BlockTTL]
@@ -101,7 +106,7 @@ WafOutage ==
 WafRecover ==
     /\ wafHealthy = FALSE
     /\ IF pendingDeletes # {} THEN
-           /\ apiWrites < MaxApiWritesPerWindow
+           /\ apiWrites + 1 < MaxApiWritesPerWindow
            /\ wafHealthy' = TRUE
            /\ remoteBlocks' = [s \in Sources |-> IF s \in pendingDeletes THEN 0 ELSE remoteBlocks[s]]
            /\ pendingDeletes' = {}
@@ -192,5 +197,8 @@ BoundedWafApiWrites ==
 
 NoUnmanagedWafMutation ==
     ~unmanagedMutated
+
+PauseAlwaysEnabled ==
+    ~paused => ENABLED PauseShield
 
 =============================================================================

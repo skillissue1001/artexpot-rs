@@ -1,0 +1,83 @@
+INVARIANT: BoundedWafApiWrites
+FILE: crates/artexpot-shield/src/sink.rs
+TEST: cargo test -p artexpot-shield -- --exact sink::tests::concurrent_blocks_and_unblock_respect_bounded_api_writes_and_pause_race
+FIND_MATCHES: 1
+UNMUTATED_RC: 0
+UNMUTATED_VERDICT: PASS
+MUTANT_RC: 101
+MUTANT_VERDICT: FAIL
+ELAPSED_SECS: 24.78
+
+=== FIND ===
+        if self.waf_healthy && self.api_writes + 1 < self.max_api_writes {
+
+
+=== REPLACE ===
+        if self.waf_healthy {
+
+
+=== UNMUTATED OUTPUT ===
+   Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.85s
+     Running unittests src/lib.rs (/target/debug/build/artexpot-shield/d09508e38bdd4c8a/out/artexpot_shield-d09508e38bdd4c8a)
+
+running 1 test
+test sink::tests::concurrent_blocks_and_unblock_respect_bounded_api_writes_and_pause_race ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.12s
+
+     Running unittests src/main.rs (/target/debug/build/artexpot-shield/59ad57824c68a64e/out/artexpot_shield-59ad57824c68a64e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; finished in 0.00s
+
+     Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/a058295c1fd05cff/out/mbt_shield_trust-a058295c1fd05cff)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests/mbt_waf_block_sink.rs (/target/debug/build/artexpot-shield/4906b0891eb8111e/out/mbt_waf_block_sink-4906b0891eb8111e)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; finished in 0.00s
+
+     Running tests/waf_runtime_contracts.rs (/target/debug/build/artexpot-shield/7ecc747ffc52f7be/out/waf_runtime_contracts-7ecc747ffc52f7be)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.00s
+
+   Doc-tests artexpot_shield
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+=== MUTANT OUTPUT ===
+   Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.58s
+     Running unittests src/lib.rs (/target/debug/build/artexpot-shield/d09508e38bdd4c8a/out/artexpot_shield-d09508e38bdd4c8a)
+
+running 1 test
+test sink::tests::concurrent_blocks_and_unblock_respect_bounded_api_writes_and_pause_race ... FAILED
+
+failures:
+
+---- sink::tests::concurrent_blocks_and_unblock_respect_bounded_api_writes_and_pause_race stdout ----
+
+thread 'sink::tests::concurrent_blocks_and_unblock_respect_bounded_api_writes_and_pause_race' (1406) panicked at crates/artexpot-shield/src/sink.rs:1362:9:
+assertion `left == right` failed
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    sink::tests::concurrent_blocks_and_unblock_respect_bounded_api_writes_and_pause_race
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 47 filtered out; finished in 0.06s
+
+error: test failed, to rerun pass `-p artexpot-shield --lib`

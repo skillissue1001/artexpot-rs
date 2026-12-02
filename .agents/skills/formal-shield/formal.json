@@ -1,0 +1,184 @@
+{
+  "checks": [
+    {
+      "id": "waf-pause-clears-blocks",
+      "property": "When an operator pauses Shield, every WAF block Shield created is removed, even after the write budget for the minute is used up.",
+      "harm": "A pause during an incident would leave real users blocked at the WAF until the budget window or the block expires.",
+      "tool": "TLA+",
+      "toolVersion": "everystate 0.4.5 (TLC); statechart report with tla2tools 1.7.4",
+      "command": "sh specs/verify.sh && cargo test -p artexpot-shield",
+      "bounds": "2 sources, time 0..3, TTL 1, 2 WAF writes per window, 184 states; conformance test replays 41 paths, 133 steps, 53/53 arrows, 661 refused actions",
+      "assumptions": [
+        "the remote WAF applies each accepted write once and reports failures",
+        "the WAF write window is 60 seconds",
+        "one Shield process owns the state directory"
+      ],
+      "covers": [
+        {
+          "path": "crates/artexpot-shield/src/sink.rs",
+          "sha256": "724a0ec0ff68dc5c826f01231e2d34678a3e12f742a32626f6f141e43998d03b",
+          "symbol": "BlockCoordinator::pause_shield"
+        },
+        {
+          "path": "crates/artexpot-shield/src/config.rs",
+          "sha256": "d6967721aef886a8949851bfaee1ce082b39096cd5e255cfeb8c7783a0aaeee2",
+          "symbol": "ShieldConfig::validate"
+        }
+      ],
+      "syncCommit": "5eb919da3e9d6cc88cd6aac3891fe53bae7f6ff5",
+      "statechart": ".agents/skills/formal-shield/waf/handoff.json",
+      "breaks": [
+        {
+          "file": "crates/artexpot-shield/src/sink.rs",
+          "find": "        if self.waf_healthy && self.api_writes < self.max_api_writes {\n",
+          "replace": "        if self.waf_healthy && self.api_writes + 1 < self.max_api_writes {\n",
+          "removes": "the write slot kept for pause",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/MBT-WAF-pause-needs-spare-write.log",
+            "sha256": "1f3cd476932e71426ce1cdf3ac11bafdbef0386d4d607fee13da33acaf72428e"
+          }
+        },
+        {
+          "file": "crates/artexpot-shield/src/sink.rs",
+          "find": "            if let Some(existing) = self.local.active_expiry(source, now) {\n                return Ok(existing);\n            }\n",
+          "replace": "\n",
+          "removes": "the idempotent re-block of an active block",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/WAF-reblock-writes-again.log",
+            "sha256": "f902aba0c525c5ef38fb6c782ea3eed362d7505e73979768fbffd7191f545d49"
+          }
+        },
+        {
+          "file": "crates/artexpot-shield/src/sink.rs",
+          "find": "        for k in self.remote_blocks.keys() {\n            if self.pending_deletes.insert(k.clone()) {\n                added = true;\n            }\n            keys.insert(k.clone());\n        }\n",
+          "replace": "        let _ = &mut added;\n",
+          "removes": "the pause path that deletes journaled remote blocks",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/PauseClearsAllBlocks.log",
+            "sha256": "24ed11fa012d2c52559c98a4bb4d321a61f41143bf9025b22401c2b9ca7d07a2"
+          }
+        },
+        {
+          "file": "crates/artexpot-shield/src/sink.rs",
+          "find": "        if self.waf_healthy && self.api_writes + 1 < self.max_api_writes {\n",
+          "replace": "        if self.waf_healthy {\n",
+          "removes": "the per-window WAF write budget",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/BoundedWafApiWrites.log",
+            "sha256": "592e1527d693ca00bd9fe169d5d6ab566a1dd1cea80616eafdd32b10b289116e"
+          }
+        },
+        {
+          "file": "crates/artexpot-shield/src/sink.rs",
+          "find": "                        } else {\n                            g.waf_healthy = false;\n                            g.pending_deletes.insert(source.to_string());\n                            g.record_settle(source, finish_now);\n                            false\n                        }\n",
+          "replace": "                        } else {\n                            g.waf_healthy = false;\n                            false\n                        }\n",
+          "removes": "clearing the outage once pending deletes are empty",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/FailOpenOnAdapterOrWafFailure.log",
+            "sha256": "aeae06bf7adcefb7ae478af3ecf41942951be10821a4052b2b8b9c4fa7319782"
+          }
+        },
+        {
+          "file": "crates/artexpot-shield/src/sink.rs",
+          "find": "                remote_blocks: disk.remote_blocks.into_iter().collect(),\n                pending_deletes: disk.pending_deletes,\n",
+          "replace": "                remote_blocks: HashMap::new(),\n                pending_deletes: BTreeSet::new(),\n",
+          "removes": "reloading persisted remote blocks with their expiry",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/WafBlockBoundedTTL.log",
+            "sha256": "f8295ff394675492cd521e3cffc1e5f385c04be1a0d65d777a50182f556b5a8a"
+          }
+        }
+      ]
+    },
+    {
+      "id": "shield-trust-replay-binding",
+      "property": "Each edge nonce and S3 bridge nonce is accepted at most once, a bridge escalation blocks only the source its minted canary key belongs to, and observe mode never blocks a request.",
+      "harm": "A replayed or forged signal could block an innocent source, and observe mode could block real traffic.",
+      "tool": "TLA+",
+      "toolVersion": "everystate 0.4.5 (TLC); statechart report with tla2tools 1.7.4",
+      "command": "sh specs/verify.sh && cargo test -p artexpot-shield",
+      "bounds": "2 sources, 1 edge nonce, 2 beacon nonces, 1 bridge token, pool size 1, time 0..2, TTL 1, 1,656 states; conformance test replays 183 paths, 655 steps, 204/204 arrows, 1,971 refused actions",
+      "assumptions": [
+        "the S3 decoy signs bridge requests with the shared canary key",
+        "the edge adapter signs each request with a fresh nonce",
+        "one Shield process owns the state directory"
+      ],
+      "covers": [
+        {
+          "path": "crates/artexpot-shield/src/store.rs",
+          "sha256": "d97250665fb5db1bca2aab5cd85ad13b22c80887d21f50f691af433d5f2d469a",
+          "symbol": "DecoySessionStore::check_and_record_bridge_nonce"
+        },
+        {
+          "path": "crates/artexpot-shield/src/engine.rs",
+          "sha256": "4569dce74d5a4a4ce405ec435e41c1efd3c9961a1cd86ff99d51e7ce32e485b3",
+          "symbol": "ShieldEngine::record_s3_canary_hit_by_cred"
+        },
+        {
+          "path": "crates/artexpot-shield/src/http.rs",
+          "sha256": "cc56ff9ce260994cbb55804a9c0a0d2a2016dd9680ff917917cfebb1198d4896",
+          "symbol": "handle_s3_canary_hit"
+        },
+        {
+          "path": "crates/artexpot-shield/src/sink.rs",
+          "sha256": "724a0ec0ff68dc5c826f01231e2d34678a3e12f742a32626f6f141e43998d03b",
+          "symbol": "BlockCoordinator::check_source_fail_open"
+        }
+      ],
+      "syncCommit": "5eb919da3e9d6cc88cd6aac3891fe53bae7f6ff5",
+      "statechart": ".agents/skills/formal-shield/trust/handoff.json",
+      "breaks": [
+        {
+          "file": "crates/artexpot-shield/src/store.rs",
+          "find": "        Ok(self.bridge_nonces.record(nonce, expiry, now)?)\n",
+          "replace": "        {\n            let _ = self.bridge_nonces.record(nonce, expiry, now)?;\n            Ok(true)\n        }\n",
+          "removes": "the S3 bridge nonce replay check",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/MBT-TRUST-bridge-nonce-replay.log",
+            "sha256": "e9325525c00fcce4886f947a4bc9a137b596c4e2d00372416dbf77b8936031d3"
+          }
+        },
+        {
+          "file": "crates/artexpot-shield/src/engine.rs",
+          "find": "        };\n        if c.cfg.mode == ShieldMode::Observe || self.blocks.is_paused() {\n            return self.observe_reply(c, \"FollowDecoyLead\", route);\n",
+          "replace": "        };\n        if self.blocks.is_paused() {\n            return self.observe_reply(c, \"FollowDecoyLead\", route);\n",
+          "removes": "the observe-mode guard on decoy follow-through",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/MBT-TRUST-observe-decoy-blocks.log",
+            "sha256": "f70cf4a09fd8932c199fdeff61e250557bc0ddf245d20200e633be2c639a0c9c"
+          }
+        },
+        {
+          "file": "crates/artexpot-shield/src/store.rs",
+          "find": "    pub fn check_and_record_beacon_nonce_at(&self, nonce: &str, now: u64) -> bool {\n        let t = nonce.trim();\n",
+          "replace": "    pub fn check_and_record_beacon_nonce_at(&self, nonce: &str, now: u64) -> bool {\n        return self.check_and_record_nonce_at(nonce, now).unwrap_or(false);\n        #[allow(unreachable_code)]\n        let t = nonce.trim();\n",
+          "removes": "the separate beacon nonce pool",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/EdgeNonceAcceptedAtMostOnce.log",
+            "sha256": "16a287da0d88a35cbe03da23067b1b4b682c6d1fb08ec10957ca3ffad3ba8724"
+          }
+        },
+        {
+          "file": "crates/artexpot-shield/src/http.rs",
+          "find": "    if req.nonce.as_deref().is_none_or(|n| {\n        !engine\n            .store()\n            .check_and_record_bridge_nonce(n, ts.saturating_add(120), now)\n            .unwrap_or(false)\n    }) {\n        return (StatusCode::UNAUTHORIZED, \"Unauthorized\\n\").into_response();\n    }\n",
+          "replace": "    let _ = ts;\n",
+          "removes": "the bridge nonce and cred_src binding on the internal endpoint",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/INV-SHIELD-04.log",
+            "sha256": "2b8692adcd1e2bd9b69663c2292934eb19e29417bacb7daba4f6ffc19b98097c"
+          }
+        },
+        {
+          "file": "crates/artexpot-shield/src/sink.rs",
+          "find": "        if paused || mode == ShieldMode::Observe {\n",
+          "replace": "        let _ = mode;\n        if paused {\n",
+          "removes": "the observe-mode allow in check_source_fail_open",
+          "artifact": {
+            "path": ".agents/skills/formal-shield/breaks/ObserveNeverActs.log",
+            "sha256": "6d326c6eab1ae3de7300cddc1a42d7b00137c68669dba1c315c2c479b44aeed8"
+          }
+        }
+      ]
+    }
+  ]
+}

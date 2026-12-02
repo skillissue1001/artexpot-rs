@@ -1,0 +1,17 @@
+[package]
+name = "artexpot-regress"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+artexpot-proto = { path = "../artexpot-proto" }
+hex = "0.4"
+proptest = "1"
+
+[dev-dependencies]
+artexpot-listener = { path = "../artexpot-listener" }
+artexpot-shield = { path = "../artexpot-shield" }
+serde_json = "1"
+tempfile = "3"
+tokio = { version = "1", features = ["rt", "macros", "time", "net"] }

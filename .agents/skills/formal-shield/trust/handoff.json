@@ -1,0 +1,29 @@
+{
+  "codeSha": "5eb919da3e9d6cc88cd6aac3891fe53bae7f6ff5",
+  "artifacts": {
+    "spec": {
+      "path": "specs/ShieldTrustAndNonce.tla",
+      "sha256": "a1b0afdb025d4e5081e0c98c218d4f1d8f02607ccac2204d12a0ff816c009cef"
+    },
+    "config": {
+      "path": "specs/ShieldTrustAndNonceFixed.cfg",
+      "sha256": "2e92954af260d228fd5c6cba95172e9866d692930f2df7c1759376e2d92d91be"
+    },
+    "view": {
+      "path": ".agents/skills/formal-shield/trust/view.ts",
+      "sha256": "775f1b664e4eb9c1724af27cf0e71c241ec444286155887f65159baf68196680"
+    },
+    "report": {
+      "path": ".agents/skills/formal-shield/trust/report.md",
+      "sha256": "7322b068a1a18f9ad868ee2ddac1751d35a1b3db838ad5efe0303e34e02aee27"
+    }
+  },
+  "invariants": {
+    "TypeOK": "Every model variable stays inside its declared range.",
+    "EdgeNonceNotEvictedByBeacon": "Unsigned beacon traffic never pushes a signed edge nonce out before its replay window ends.",
+    "ObserveNeverBlocksAuthz": "In observe mode the ext_authz check never answers 403.",
+    "S3BridgeReplayAndBindingSafe": "Each S3 bridge token is accepted at most once, and an escalation blocks only the source its canary key was minted for.",
+    "RestartReconcilesRemoteBlocks": "After a restart Shield still knows every live remote block, and none outlives its time."
+  },
+  "replays": []
+}

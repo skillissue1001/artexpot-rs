@@ -15,7 +15,7 @@ concurrency:
 jobs:
   formal-verification:
     name: Formal Verification (TLA+ / everystate)
-    runs-on: ubuntu-latest
+    runs-on: boat-large
     steps:
       - uses: actions/checkout@v7
 
@@ -34,7 +34,7 @@ jobs:
 
   rust-and-conformance:
     name: Rust Clippy, Tests & Live Trace Conformance
-    runs-on: ubuntu-latest
+    runs-on: boat-xlarge
     steps:
       - uses: actions/checkout@v7
 
@@ -54,15 +54,18 @@ jobs:
       - name: Run Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Build workspace binaries (spawned by the artexpot-regress history tests)
+        run: cargo build --workspace --bins
+
       - name: Run workspace tests and live everystate conform checks
         run: cargo test --workspace
 
-      - name: Run Cloudflare Worker edge adapter tests
-        run: node --test deploy/shield/cloudflare-worker.test.mjs
+      - name: Run Cloudflare Worker edge adapter tests and edge bug-history properties
+        run: node --test deploy/shield/cloudflare-worker.test.mjs deploy/shield/regress-history.test.mjs
 
   cargo-audit:
     name: Dependency Security Audit (cargo-audit)
-    runs-on: ubuntu-latest
+    runs-on: boat-large
     steps:
       - uses: actions/checkout@v7
 
@@ -73,7 +76,7 @@ jobs:
 
   docker-stack:
     name: Docker Build, Live Stack & Edge Adapter Smoke Tests
-    runs-on: ubuntu-latest
+    runs-on: boat-xlarge
     env:
       ARTEXPOT_PROBE_HOLD_SECS: "1"
       ARTEXPOT_PASSIVE_LINGER_SECS: "1"
@@ -392,23 +395,27 @@ jobs:
           class H(http.server.BaseHTTPRequestHandler):
               def _reply(self):
                   length = int(self.headers.get("Content-Length", "0"))
-                  if length:
-                      self.rfile.read(length)
+                  body = self.rfile.read(length) if length else b""
                   payload = json.dumps({
                       "origin": True,
                       "method": self.command,
                       "path": self.path,
+                      "cookie": self.headers.get("Cookie"),
+                      "authorization": self.headers.get("Authorization"),
+                      "content_length": self.headers.get("Content-Length"),
+                      "body": body.decode("utf-8", errors="replace"),
                   }).encode("utf-8")
                   self.send_response(200)
                   self.send_header("Content-Type", "application/json")
                   self.send_header("Content-Length", str(len(payload)))
                   self.end_headers()
-                  self.wfile.write(payload)
+                  if self.command != "HEAD":
+                      self.wfile.write(payload)
               def do_GET(self): self._reply()
               def do_POST(self): self._reply()
+              def do_PUT(self): self._reply()
               def do_HEAD(self): self._reply()
               def log_message(self, fmt, *args): pass
-
           http.server.ThreadingHTTPServer(("0.0.0.0", 8080), H).serve_forever()
           PY
 
@@ -465,18 +472,34 @@ jobs:
                   data = r.read().decode("utf-8", errors="replace")
                   return r.status, dict((k.lower(), v) for k, v in r.getheaders()), data
 
-              # 1. Origin routes, well-known, robots, and POST writes reach mock-origin untouched
+              # 1. Origin routes, well-known, robots, uppercase routes, and non-matching methods
+              #    reach mock-origin untouched with body and credentials intact.
+              origin_hdrs = {
+                  "Cookie": "session=ci-origin-cookie",
+                  "Authorization": "Bearer ci-origin-token",
+                  "Content-Type": "application/json",
+              }
               for method, path, body in [
                   ("GET", "/", None),
                   ("GET", "/.well-known/acme-challenge/ci", None),
                   ("GET", "/robots.txt", None),
+                  ("GET", "/.ENV", None),
+                  ("GET", "/__shield/WATCH.JS", None),
+                  ("GET", "/__Shield/j/abc", None),
                   ("POST", "/api/data", '{"ok":true}'),
                   ("POST", "/.env", '{"write":"origin"}'),
+                  ("PUT", "/__shield/watch.js", '{"upload":true}'),
+                  ("GET", "/__shield/beacon", None),
               ]:
-                  st, _, txt = req(method, path, body=body)
+                  st, _, txt = req(method, path, headers=origin_hdrs, body=body)
                   assert st == 200, f"{name} {method} {path} expected 200, got {st}"
                   obj = json.loads(txt)
                   assert obj["origin"] is True and obj["path"] == path, f"{name} bad origin payload: {obj}"
+                  assert obj["cookie"] == origin_hdrs["Cookie"], f"{name} {method} {path} lost Cookie: {obj}"
+                  assert obj["authorization"] == origin_hdrs["Authorization"], f"{name} {method} {path} lost Authorization: {obj}"
+                  if body is not None:
+                      assert obj["body"] == body, f"{name} {method} {path} mangled body: {obj}"
+                      assert obj["content_length"] == str(len(body)), f"{name} {method} {path} lost Content-Length: {obj}"
 
               # 2. Sensor & decoy routes reach Shield with sensitive + spoofable headers stripped
               spoof_hdrs = {
@@ -498,6 +521,12 @@ jobs:
               st_env, hdr_env, txt_env = req("GET", "/.env", headers=spoof_hdrs)
               assert st_env == 200 and "AWS_ACCESS_KEY_ID=" in txt_env, f"{name} /.env decoy failed: {st_env} {txt_env[:120]}"
               assert "noindex" in hdr_env.get("x-robots-tag", "")
+
+              # Encoded decoy forms that Shield rejects as pass-real must return 404 with no Shield JSON/pass-real leak
+              st_enc, hdr_enc, txt_enc = req("GET", "/%2eenv")
+              assert st_enc == 404, f"{name} /%2eenv expected 404, got {st_enc} {txt_enc[:120]}"
+              assert hdr_enc.get("x-shield-decision") == "degrade-404", f"{name} /%2eenv decision mismatch: {hdr_enc}"
+              assert "pass-real" not in txt_enc and '"decision"' not in txt_enc, f"{name} /%2eenv leaked Shield body: {txt_enc}"
               print(f"{name}: live origin + stripped-header Shield decoy/sensor routing verified.")
           PY
 
@@ -516,9 +545,13 @@ jobs:
                   data = r.read().decode("utf-8", errors="replace")
                   return r.status, dict((k.lower(), v) for k, v in r.getheaders()), data
 
-              for path in ["/.env", "/__shield/watch.js"]:
-                  st, hdrs, txt = req("GET", path)
-                  assert st == 404, f"{name} degraded {path} expected 404, got {st}"
+              for method, path, body in [("GET", "/.env", None), ("GET", "/__shield/watch.js", None), ("POST", "/__shield/beacon", "{}")]:
+                  c = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                  c.request(method, path, body=body)
+                  r = c.getresponse()
+                  txt = r.read().decode("utf-8", errors="replace")
+                  hdrs = dict((k.lower(), v) for k, v in r.getheaders())
+                  assert r.status == 404, f"{name} degraded {method} {path} expected 404, got {r.status}"
                   assert "noindex" in hdrs.get("x-robots-tag", ""), f"{name} {path} missing noindex: {hdrs}"
                   assert hdrs.get("x-shield-decision") == "degrade-404", f"{name} {path} missing degrade-404 header: {hdrs}"
                   assert '"origin"' not in txt, f"{name} {path} leaked to origin!"

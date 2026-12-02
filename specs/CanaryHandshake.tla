@@ -200,4 +200,6 @@ NoZombieRegistration == ~zombieResurrection
 
 NoLostForceRegister == ~lostForceReg
 
+NoExpiredAccepted == ~expiredAccepted
+
 =============================================================================

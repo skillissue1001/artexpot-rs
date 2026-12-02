@@ -1,0 +1,40 @@
+---
+title: "WafBlockSink"
+---
+stateDiagram-v2
+  s0: healthy/live/clear/pd0
+  s1: down/live/clear/pd0
+  s2: healthy/paused/clear/pd0
+  s3: healthy/live/blocked/pd0
+  s4: down/live/blocked/pd0
+  s5: down/paused/clear/pd0
+  s6: down/live/clear/pd1
+  s7: down/paused/clear/pd1
+  s8: down/live/blocked/pd1
+  [*] --> s0
+  s0 --> s1: WafOutage
+  s0 --> s2: PauseShield
+  s0 --> s3: BlockSource
+  s1 --> s0: WafRecover
+  s1 --> s4: BlockSource
+  s1 --> s5: PauseShield
+  s2 --> s0: ResumeShield
+  s2 --> s5: WafOutage
+  s3 --> s0: Tick
+  s3 --> s2: PauseShield
+  s3 --> s4: WafOutage
+  s4 --> s1: Tick
+  s4 --> s5: PauseShield
+  s4 --> s3: WafRecover
+  s5 --> s1: ResumeShield
+  s5 --> s2: WafRecover
+  s4 --> s6: Tick
+  s4 --> s7: PauseShield
+  s6 --> s0: WafRecover
+  s6 --> s8: BlockSource
+  s6 --> s7: PauseShield
+  s7 --> s6: ResumeShield
+  s8 --> s3: WafRecover
+  s8 --> s6: Tick
+  s8 --> s7: PauseShield
+  s7 --> s2: WafRecover

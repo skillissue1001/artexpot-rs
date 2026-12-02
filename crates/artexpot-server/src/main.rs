@@ -1,10 +1,7 @@
-use artexpot_proto::session::SessionEngine;
-use artexpot_proto::state::StateStore;
+use artexpot_proto::{session::SessionEngine, state::StateStore};
 use artexpot_server::{ServerState, router};
 use clap::Parser;
-use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -25,24 +22,25 @@ struct Args {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let store = StateStore::new(&args.v2_dir);
-    let engine = match SessionEngine::load(store, args.descriptor.into_bytes()) {
-        Ok(e) => {
-            println!("v2 protocol enabled on path {}", e.conf().path);
-            Some(Arc::new(e))
-        }
-        Err(err) => {
-            eprintln!("v2 protocol not initialized ({err}); running as passive callback sink only");
-            None
-        }
-    };
-    let state = Arc::new(ServerState::new(args.log, engine));
-    let app = router(state);
+    let engine =
+        match SessionEngine::load(StateStore::new(&args.v2_dir), args.descriptor.into_bytes()) {
+            Ok(e) => {
+                println!("v2 protocol enabled on path {}", e.conf().path);
+                Some(Arc::new(e))
+            }
+            Err(err) => {
+                eprintln!(
+                    "v2 protocol not initialized ({err}); running as passive callback sink only"
+                );
+                None
+            }
+        };
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     println!("artexpot-server listening on {}", listener.local_addr()?);
     axum::serve(
         listener,
-        app.into_make_service_with_connect_info::<SocketAddr>(),
+        router(Arc::new(ServerState::new(args.log, engine)))
+            .into_make_service_with_connect_info::<SocketAddr>(),
     )
     .await?;
     Ok(())

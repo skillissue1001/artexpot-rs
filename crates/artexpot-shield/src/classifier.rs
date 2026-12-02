@@ -1,14 +1,10 @@
-//! Pure, deterministic URL canonicalizer and route classifier.
-//!
-//! Enforces strict real-route isolation (`RealRoutesNeverDiverted`):
-//! - Public pages, write endpoints, `/.well-known/*`, and ingress-verified CDN
-//!   bots (NEVER trusted via raw `User-Agent`) always pass straight through.
-//! - Percent-encoded traversal (`%2e`, `%2f`, `%5c`), dot segments (`.` / `..`),
-//!   and control characters are rejected before probe matching.
+//! Pure, deterministic URL canonicalizer and route classifier (`RealRoutesNeverDiverted`).
 
-use crate::config::{ProbeMode, ShieldConfig};
+use crate::config::{CompiledShieldConfig, ProbeMode, ShieldConfig};
 use http::{HeaderMap, Method};
 use percent_encoding::percent_decode_str;
+use std::borrow::Cow;
+use std::collections::HashSet;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RealRouteReason {
@@ -29,67 +25,67 @@ pub enum RouteDecision {
     DecoyProbe { canonical_path: String },
 }
 
-/// Canonicalize a raw request target path, rejecting traversal or control bytes.
-pub fn canonicalize_path(raw_target: &str) -> Option<String> {
-    let path_only = raw_target
-        .split(['?', '#'])
-        .next()
-        .unwrap_or(raw_target);
-    if !path_only.starts_with('/') {
-        return None;
-    }
-    if path_only
-        .bytes()
-        .any(|b| b.is_ascii_control() || b == b'\\')
-    {
-        return None;
-    }
-    // Reject encoded traversal/slash/backslash/NUL before decoding
-    let lower = path_only.to_ascii_lowercase();
-    if lower.contains("%00")
-        || lower.contains("%2e")
-        || lower.contains("%2f")
-        || lower.contains("%5c")
-    {
-        return None;
-    }
+fn has_forbidden_percent(bytes: &[u8]) -> bool {
+    bytes.iter().enumerate().any(|(i, &b)| {
+        b == b'%'
+            && bytes.get(i + 1..i + 3).is_some_and(|h| {
+                h.eq_ignore_ascii_case(b"00")
+                    || h.eq_ignore_ascii_case(b"2e")
+                    || h.eq_ignore_ascii_case(b"2f")
+                    || h.eq_ignore_ascii_case(b"5c")
+            })
+    })
+}
 
-    let decoded = percent_decode_str(path_only).decode_utf8().ok()?;
-    if decoded
-        .bytes()
-        .any(|b| b.is_ascii_control() || b == b'\\')
-    {
+/// Canonicalize a raw request path, borrowing with zero allocation when already clean.
+pub fn canonicalize_path(raw_target: &str) -> Option<Cow<'_, str>> {
+    let path_only = raw_target.split(['?', '#']).next().unwrap_or(raw_target);
+    let bytes = path_only.as_bytes();
+    if !path_only.starts_with('/') || bytes.iter().any(|&b| b.is_ascii_control() || b == b'\\') {
         return None;
     }
-
-    // Collapse repeated slashes and reject any `.` or `..` path segment.
-    let mut segments = Vec::new();
-    for seg in decoded.split('/') {
-        if seg.is_empty() {
-            continue;
-        }
+    let (has_pct, has_dup) = (bytes.contains(&b'%'), bytes.windows(2).any(|w| w == b"//"));
+    if !has_pct && !has_dup {
+        return (!path_only.split('/').any(|s| s == "." || s == ".."))
+            .then_some(Cow::Borrowed(path_only));
+    }
+    if has_pct && has_forbidden_percent(bytes) {
+        return None;
+    }
+    let decoded: Cow<'_, str> = if has_pct {
+        percent_decode_str(path_only).decode_utf8().ok()?
+    } else {
+        Cow::Borrowed(path_only)
+    };
+    if decoded.bytes().any(|b| b.is_ascii_control() || b == b'\\') {
+        return None;
+    }
+    let mut out = String::with_capacity(decoded.len());
+    for seg in decoded.split('/').filter(|s| !s.is_empty()) {
         if seg == "." || seg == ".." {
             return None;
         }
-        segments.push(seg);
+        out.push('/');
+        out.push_str(seg);
     }
-
-    if segments.is_empty() {
-        Some("/".to_string())
-    } else {
-        let mut out = String::with_capacity(decoded.len());
-        for seg in segments {
-            out.push('/');
-            out.push_str(seg);
-        }
-        if decoded.ends_with('/') && out != "/" {
-            out.push('/');
-        }
-        Some(out)
+    if out.is_empty() {
+        return Some(Cow::Borrowed("/"));
     }
+    if decoded.ends_with('/') {
+        out.push('/');
+    }
+    Some(Cow::Owned(out))
 }
 
-/// Pure route classifier against a validated `ShieldConfig`.
+fn path_prefix_matches(canonical: &str, probe: &str) -> bool {
+    let base = probe.trim_end_matches('/');
+    !base.is_empty()
+        && (canonical == base
+            || canonical
+                .strip_prefix(base)
+                .is_some_and(|r| r.starts_with('/')))
+}
+
 pub struct RouteClassifier;
 
 impl RouteClassifier {
@@ -99,73 +95,72 @@ impl RouteClassifier {
         raw_path: &str,
         headers: &HeaderMap,
     ) -> RouteDecision {
-        // 1. Trusted ingress verified-bot header (NEVER raw User-Agent)
-        if let Some(ref hdr_name) = cfg.verified_bot_header
-            && let Some(val) = headers.get(hdr_name.as_str()).and_then(|v| v.to_str().ok())
-            && val.trim() == cfg.verified_bot_value
-        {
+        Self::classify_inner(cfg, None, method, raw_path, headers)
+    }
+
+    pub fn classify_compiled(
+        compiled: &CompiledShieldConfig,
+        method: &Method,
+        raw_path: &str,
+        headers: &HeaderMap,
+    ) -> RouteDecision {
+        Self::classify_inner(
+            &compiled.config,
+            Some(&compiled.probe_exact),
+            method,
+            raw_path,
+            headers,
+        )
+    }
+
+    fn classify_inner(
+        cfg: &ShieldConfig,
+        probe_exact: Option<&HashSet<String>>,
+        method: &Method,
+        raw_path: &str,
+        headers: &HeaderMap,
+    ) -> RouteDecision {
+        if cfg.is_verified_bot(headers) {
             return RouteDecision::PassReal(RealRouteReason::VerifiedBot);
         }
-
-        // 2. Canonicalize & reject traversal
         let Some(canonical) = canonicalize_path(raw_path) else {
             return RouteDecision::PassReal(RealRouteReason::InvalidOrTraversalPath);
         };
-
-        // 3. /.well-known/* and /robots.txt are always real routes
-        if canonical == "/.well-known"
-            || canonical.starts_with("/.well-known/")
-            || canonical == "/robots.txt"
-        {
+        let c = canonical.as_ref();
+        if c == "/.well-known" || c.starts_with("/.well-known/") || c == "/robots.txt" {
             return RouteDecision::PassReal(RealRouteReason::WellKnown);
         }
-
-        // 4. Watch sensor beacon accepts POST only on exact beacon_path
-        if *method == Method::POST && canonical == cfg.beacon_path {
+        if *method == Method::POST && c == cfg.beacon_path {
             return RouteDecision::WatchBeacon;
         }
-
-        // 5. All other non-GET/HEAD write methods never enter decoy sessions
         if *method != Method::GET && *method != Method::HEAD {
             return RouteDecision::PassReal(RealRouteReason::WriteOrNonRead);
         }
-
-        // 6. Mode 1 Watch sensor JS and paired honey .js.map
-        if canonical == cfg.sensor_path {
+        if c == cfg.sensor_path {
             return RouteDecision::WatchSensor;
         }
-        if canonical == cfg.sensor_map_path {
+        if c == cfg.sensor_map_path {
             return RouteDecision::HoneySourceMap;
         }
-
-        // 7. Edge decoy lead under journey_prefix/*
-        if let Some(subpath) = canonical.strip_prefix(&cfg.journey_prefix)
+        if let Some(subpath) = c.strip_prefix(&cfg.journey_prefix)
             && !subpath.is_empty()
         {
             return RouteDecision::JourneyLead {
                 subpath: subpath.to_string(),
             };
         }
-
-        // 8. Attack-only probe_paths (Exact vs Path mode)
-        for probe in &cfg.probe_paths {
-            let matched = match cfg.probe_mode {
-                ProbeMode::Exact => canonical == *probe,
-                ProbeMode::Path => {
-                    canonical == *probe
-                        || canonical
-                            .strip_prefix(probe.as_str())
-                            .is_some_and(|rest| rest.starts_with('/'))
-                }
-            };
-            if matched {
-                return RouteDecision::DecoyProbe {
-                    canonical_path: canonical,
-                };
+        let matched = match cfg.probe_mode {
+            ProbeMode::Exact => probe_exact
+                .map_or_else(|| cfg.probe_paths.iter().any(|p| p == c), |s| s.contains(c)),
+            ProbeMode::Path => cfg.probe_paths.iter().any(|p| path_prefix_matches(c, p)),
+        };
+        if matched {
+            RouteDecision::DecoyProbe {
+                canonical_path: canonical.into_owned(),
             }
+        } else {
+            RouteDecision::PassReal(RealRouteReason::PublicRoute)
         }
-
-        RouteDecision::PassReal(RealRouteReason::PublicRoute)
     }
 }
 
@@ -176,9 +171,7 @@ mod tests {
 
     #[test]
     fn isolates_real_routes_well_known_writes_and_verified_bots() {
-        let cfg = ShieldConfig::default();
-        let empty = HeaderMap::new();
-
+        let (cfg, empty) = (ShieldConfig::default(), HeaderMap::new());
         assert_eq!(
             RouteClassifier::classify(&cfg, &Method::GET, "/", &empty),
             RouteDecision::PassReal(RealRouteReason::PublicRoute)
@@ -201,7 +194,6 @@ mod tests {
             RouteDecision::PassReal(RealRouteReason::WriteOrNonRead)
         );
 
-        // Raw User-Agent Googlebot is NOT trusted as a verified bot
         let mut fake_bot = HeaderMap::new();
         fake_bot.insert("user-agent", HeaderValue::from_static("Googlebot/2.1"));
         assert_eq!(
@@ -211,9 +203,8 @@ mod tests {
             }
         );
 
-        // Configured ingress verified-bot header IS trusted
         let mut real_bot = HeaderMap::new();
-        real_bot.insert("x-shield-verified-bot", HeaderValue::from_static("1"));
+        real_bot.insert("x-shield-verified-bot", HeaderValue::from_static(" 1 "));
         assert_eq!(
             RouteClassifier::classify(&cfg, &Method::GET, "/.env", &real_bot),
             RouteDecision::PassReal(RealRouteReason::VerifiedBot)
@@ -222,9 +213,11 @@ mod tests {
 
     #[test]
     fn canonicalization_rejects_traversal_and_enforces_exact_vs_path() {
-        let mut cfg = ShieldConfig::default();
-        let empty = HeaderMap::new();
-
+        let (mut cfg, empty) = (ShieldConfig::default(), HeaderMap::new());
+        assert!(matches!(
+            canonicalize_path("/.env?a=1"),
+            Some(Cow::Borrowed("/.env"))
+        ));
         assert_eq!(
             RouteClassifier::classify(&cfg, &Method::GET, "/%2e%2e/.env", &empty),
             RouteDecision::PassReal(RealRouteReason::InvalidOrTraversalPath)
@@ -233,18 +226,66 @@ mod tests {
             RouteClassifier::classify(&cfg, &Method::GET, "/foo/../.env", &empty),
             RouteDecision::PassReal(RealRouteReason::InvalidOrTraversalPath)
         );
-        // Exact mode does not match subpaths
         assert_eq!(
             RouteClassifier::classify(&cfg, &Method::GET, "/.env/extra", &empty),
             RouteDecision::PassReal(RealRouteReason::PublicRoute)
         );
-        // Path mode matches subpaths cleanly
         cfg.probe_mode = ProbeMode::Path;
         assert_eq!(
             RouteClassifier::classify(&cfg, &Method::GET, "/.env/extra", &empty),
             RouteDecision::DecoyProbe {
                 canonical_path: "/.env/extra".into()
             }
+        );
+    }
+
+    #[test]
+    fn path_mode_matches_trailing_slash_probe_prefix_inv_shield_03() {
+        let mut cfg = ShieldConfig {
+            probe_mode: ProbeMode::Path,
+            ..Default::default()
+        };
+        cfg.probe_paths.push("/wp-admin/".to_string());
+        let empty = HeaderMap::new();
+        assert_eq!(
+            RouteClassifier::classify(&cfg, &Method::GET, "/wp-admin/index.php", &empty),
+            RouteDecision::DecoyProbe {
+                canonical_path: "/wp-admin/index.php".into()
+            }
+        );
+        assert_eq!(
+            RouteClassifier::classify(&cfg, &Method::GET, "/wp-admin/", &empty),
+            RouteDecision::DecoyProbe {
+                canonical_path: "/wp-admin/".into()
+            }
+        );
+        assert_eq!(
+            RouteClassifier::classify(&cfg, &Method::GET, "/wp-admin", &empty),
+            RouteDecision::DecoyProbe {
+                canonical_path: "/wp-admin".into()
+            }
+        );
+        assert_eq!(
+            RouteClassifier::classify(&cfg, &Method::GET, "/wp-admin2", &empty),
+            RouteDecision::PassReal(RealRouteReason::PublicRoute)
+        );
+    }
+
+    #[test]
+    fn verified_bot_check_trims_and_ignores_ascii_case() {
+        let cfg = ShieldConfig {
+            verified_bot_value: "True".into(),
+            ..Default::default()
+        };
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            "x-shield-verified-bot",
+            HeaderValue::from_static("  tRuE  "),
+        );
+        assert!(cfg.is_verified_bot(&hdrs));
+        assert_eq!(
+            RouteClassifier::classify(&cfg, &Method::GET, "/.env", &hdrs),
+            RouteDecision::PassReal(RealRouteReason::VerifiedBot)
         );
     }
 }

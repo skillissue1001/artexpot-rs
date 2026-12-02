@@ -1,0 +1,60 @@
+INVARIANT: MBT-TRUST-observe-decoy-blocks
+FILE: crates/artexpot-shield/src/engine.rs
+TEST: cargo test -p artexpot-shield --test mbt_shield_trust
+FIND_MATCHES: 1
+UNMUTATED_RC: 0
+UNMUTATED_VERDICT: PASS
+MUTANT_RC: 101
+MUTANT_VERDICT: FAIL
+ELAPSED_SECS: 17.77
+
+=== FIND ===
+        };
+        if c.cfg.mode == ShieldMode::Observe || self.blocks.is_paused() {
+            return self.observe_reply(c, "FollowDecoyLead", route);
+
+
+=== REPLACE ===
+        };
+        if self.blocks.is_paused() {
+            return self.observe_reply(c, "FollowDecoyLead", route);
+
+
+=== UNMUTATED OUTPUT ===
+   Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.39s
+     Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/a058295c1fd05cff/out/mbt_shield_trust-a058295c1fd05cff)
+
+running 2 tests
+test fixture_pins_match_committed_spec_and_config ... ok
+test shield_trust_and_nonce_mbt_path_conformance ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.09s
+
+=== MUTANT OUTPUT ===
+   Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.40s
+     Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/a058295c1fd05cff/out/mbt_shield_trust-a058295c1fd05cff)
+
+running 2 tests
+test fixture_pins_match_committed_spec_and_config ... ok
+test shield_trust_and_nonce_mbt_path_conformance ... FAILED
+
+failures:
+
+---- shield_trust_and_nonce_mbt_path_conformance stdout ----
+ShieldTrustAndNonce MBT summary: paths=183, steps=655, refused_checks=1971 (horizon_skipped=0), arrows=204/204, divergences=908 (step=0, refused=908)
+  category refused:InstallBlock(s1) (count=412): sample=path 0 init refused 'InstallBlock(s1)': accepted=true before=TrustModelState { now: 0, mode: "observe", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 0, "s2": 0}, remote_blocks_mem: {"s1": 0, "s2": 0}, remote_blocks_actual: {"s1": 0, "s2": 0}, blocks_disk: {"s1": 0, "s2": 0}, minted_canary: {"s1": false, "s2": false}, bridge_seen: {}, bridge_accepts: {"t1": 0}, authz_returned_403_in_observe: false, unbound_escalation: false } after=TrustModelState { now: 0, mode: "observe", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 1, "s2": 0}, remote_blocks_mem: {"s1": 1, "s2": 0}, remote_blocks_actual: {"s1": 1, "s2": 0}, blocks_disk: {"s1": 1, "s2": 0}, minted_canary: {"s1": false, "s2": false}, bridge_seen: {}, bridge_accepts: {"t1": 0}, authz_returned_403_in_observe: false, unbound_escalation: false }
+  category refused:InstallBlock(s2) (count=496): sample=path 0 init refused 'InstallBlock(s2)': accepted=true before=TrustModelState { now: 0, mode: "observe", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 0, "s2": 0}, remote_blocks_mem: {"s1": 0, "s2": 0}, remote_blocks_actual: {"s1": 0, "s2": 0}, blocks_disk: {"s1": 0, "s2": 0}, minted_canary: {"s1": false, "s2": false}, bridge_seen: {}, bridge_accepts: {"t1": 0}, authz_returned_403_in_observe: false, unbound_escalation: false } after=TrustModelState { now: 0, mode: "observe", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 0, "s2": 1}, remote_blocks_mem: {"s1": 0, "s2": 1}, remote_blocks_actual: {"s1": 0, "s2": 1}, blocks_disk: {"s1": 0, "s2": 1}, minted_canary: {"s1": false, "s2": false}, bridge_seen: {}, bridge_accepts: {"t1": 0}, authz_returned_403_in_observe: false, unbound_escalation: false }
+
+thread 'shield_trust_and_nonce_mbt_path_conformance' (724) panicked at crates/artexpot-shield/tests/mbt_shield_trust.rs:772:5:
+ShieldTrustAndNonce MBT found 908 divergence(s); first: path 0 init refused 'InstallBlock(s1)': accepted=true before=TrustModelState { now: 0, mode: "observe", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 0, "s2": 0}, remote_blocks_mem: {"s1": 0, "s2": 0}, remote_blocks_actual: {"s1": 0, "s2": 0}, blocks_disk: {"s1": 0, "s2": 0}, minted_canary: {"s1": false, "s2": false}, bridge_seen: {}, bridge_accepts: {"t1": 0}, authz_returned_403_in_observe: false, unbound_escalation: false } after=TrustModelState { now: 0, mode: "observe", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 1, "s2": 0}, remote_blocks_mem: {"s1": 1, "s2": 0}, remote_blocks_actual: {"s1": 1, "s2": 0}, blocks_disk: {"s1": 1, "s2": 0}, minted_canary: {"s1": false, "s2": false}, bridge_seen: {}, bridge_accepts: {"t1": 0}, authz_returned_403_in_observe: false, unbound_escalation: false }
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    shield_trust_and_nonce_mbt_path_conformance
+
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 10.66s
+
+error: test failed, to rerun pass `-p artexpot-shield --test mbt_shield_trust`
