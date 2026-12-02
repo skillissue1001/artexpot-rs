@@ -427,3 +427,33 @@ fn legacy_hsa_txt_entries_remain_rejected_on_upgrade() {
         "hsA.txt must remain read-only"
     );
 }
+
+#[test]
+fn replay_log_full_evicts_oldest_inserted_not_sooner_expiry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("r.log");
+    let log = ReplayLog::open(&p, 4, 1_000_000, 0, 1000).unwrap();
+    for i in 0..4 {
+        assert!(log.record(&format!("far{i}"), 1900, 1000).unwrap());
+    }
+    assert!(log.record("legit", 1300, 1000).unwrap());
+    assert!(
+        !log.record("legit", 1300, 1001).unwrap(),
+        "newer live entry with sooner expiry must not be evicted before older entries"
+    );
+    assert!(
+        log.record("far0", 1900, 1001).unwrap(),
+        "oldest-inserted entry far0 must have been evicted when cap was exceeded"
+    );
+    // Preserves insertion order across compaction too.
+    log.compact(1001).unwrap();
+    assert!(log.record("after_compact", 1200, 1001).unwrap());
+    assert!(
+        !log.record("after_compact", 1200, 1002).unwrap(),
+        "newer entry inserted after compaction must survive cap eviction"
+    );
+    assert!(
+        !log.record("legit", 1300, 1002).unwrap(),
+        "legit inserted after far1..far3 must survive eviction of far1/far2"
+    );
+}

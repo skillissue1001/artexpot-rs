@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashMap, HashSet},
+    collections::{BinaryHeap, HashMap, HashSet, VecDeque},
     fmt,
     fs::{self, File, OpenOptions},
     io::{self, BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom, Write},
@@ -544,9 +544,89 @@ pub struct ReplayLog {
     inner: Mutex<ReplayInner>,
 }
 #[derive(Default)]
+struct ReplayIndex {
+    entries: HashMap<Box<str>, (i64, u64)>,
+    expiry_heap: BinaryHeap<Reverse<(i64, u64, Box<str>)>>,
+    evict_order: VecDeque<(u64, Box<str>)>,
+    next_seq: u64,
+}
+impl ReplayIndex {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.expiry_heap.clear();
+        self.evict_order.clear();
+        self.next_seq = 0;
+    }
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+    fn is_live(&self, key: &str, now: i64) -> bool {
+        self.entries.get(key).is_some_and(|&(exp, _)| exp >= now)
+    }
+    fn active_count(&self, now: i64) -> usize {
+        self.entries.values().filter(|&&(e, _)| e >= now).count()
+    }
+    fn prune_expired(&mut self, now: i64) {
+        while self
+            .expiry_heap
+            .peek()
+            .is_some_and(|Reverse((e, _, _))| *e < now)
+        {
+            if let Some(Reverse((e, s, k))) = self.expiry_heap.pop()
+                && self.entries.get(&k) == Some(&(e, s))
+            {
+                self.entries.remove(&k);
+            }
+        }
+        while self
+            .evict_order
+            .front()
+            .is_some_and(|(s, k)| !self.entries.get(k).is_some_and(|&(_, cur_s)| cur_s == *s))
+        {
+            self.evict_order.pop_front();
+        }
+    }
+    fn insert(&mut self, key: &str, exp: i64, now: i64, max_entries: usize) {
+        if exp < now {
+            return;
+        }
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let k: Box<str> = key.into();
+        self.entries.insert(k.clone(), (exp, seq));
+        self.expiry_heap.push(Reverse((exp, seq, k.clone())));
+        self.evict_order.push_back((seq, k));
+        while self.entries.len() > max_entries {
+            let Some((s, k)) = self.evict_order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&k).is_some_and(|&(_, cur_s)| cur_s == s) {
+                self.entries.remove(&k);
+            }
+        }
+    }
+    fn retain_and_rebuild(&mut self, now: i64) -> Vec<(i64, Box<str>)> {
+        self.entries.retain(|_, (exp, _)| *exp >= now);
+        self.expiry_heap.clear();
+        self.evict_order.clear();
+        let mut live: Vec<(u64, i64, Box<str>)> = self
+            .entries
+            .iter()
+            .map(|(k, &(exp, seq))| (seq, exp, k.clone()))
+            .collect();
+        live.sort_unstable_by_key(|&(seq, _, _)| seq);
+        let mut out = Vec::with_capacity(live.len());
+        for (seq, exp, k) in live {
+            self.expiry_heap.push(Reverse((exp, seq, k.clone())));
+            self.evict_order.push_back((seq, k.clone()));
+            out.push((exp, k));
+        }
+        out
+    }
+}
+#[derive(Default)]
 struct ReplayInner {
-    entries: HashMap<Box<str>, i64>,
-    order: BinaryHeap<Reverse<(i64, Box<str>)>>,
+    index: ReplayIndex,
     disk_lines: usize,
     cur: FileCursor,
     append_file: Option<File>,
@@ -559,52 +639,17 @@ fn parse_replay_line(line: &str) -> Option<(&str, i64)> {
     }
     v.parse().ok().map(|v| (k, v))
 }
-fn insert_active_entry(
-    entries: &mut HashMap<Box<str>, i64>,
-    order: &mut BinaryHeap<Reverse<(i64, Box<str>)>>,
-    key: &str,
-    exp: i64,
-    now: i64,
-    max_entries: usize,
-) {
-    if exp < now {
-        return;
-    }
-    let k: Box<str> = key.into();
-    entries.insert(k.clone(), exp);
-    order.push(Reverse((exp, k)));
-    while entries.len() > max_entries {
-        let Some(Reverse((e, k))) = order.pop() else {
-            break;
-        };
-        if entries.get(&k) == Some(&e) {
-            entries.remove(&k);
-        }
-    }
-}
 impl ReplayInner {
-    fn insert_active(&mut self, key: &str, exp: i64, now: i64, max_entries: usize) {
-        insert_active_entry(
-            &mut self.entries,
-            &mut self.order,
-            key,
-            exp,
-            now,
-            max_entries,
-        );
-    }
     fn compact_file(&mut self, path: &Path, now: i64, offset: i64) -> io::Result<usize> {
-        self.entries.retain(|_, exp| *exp >= now);
-        self.order.clear();
-        let mut buf = String::with_capacity(self.entries.len() * 48);
-        for (k, &exp) in &self.entries {
-            self.order.push(Reverse((exp, k.clone())));
+        let live = self.index.retain_and_rebuild(now);
+        let mut buf = String::with_capacity(live.len() * 48);
+        for (exp, k) in &live {
             buf.push_str(&format!("{k} {}\n", exp.saturating_sub(offset)));
         }
         write_bytes_atomic(path, buf.as_bytes(), 0o600)?;
-        (self.append_file, self.disk_lines) = (None, self.entries.len());
+        (self.append_file, self.disk_lines) = (None, self.index.len());
         self.cur = FileCursor::open_at_eof(path, false).unwrap_or_default();
-        Ok(self.entries.len())
+        Ok(self.index.len())
     }
 }
 impl ReplayLog {
@@ -627,7 +672,7 @@ impl ReplayLog {
         };
         if log.existed_on_load {
             log.with_locked(now, |g| {
-                if g.disk_lines > g.entries.len() || g.cur.needs_newline {
+                if g.disk_lines > g.index.len() || g.cur.needs_newline {
                     let _ = g.compact_file(&log.path, now, log.offset);
                 }
                 Ok(())
@@ -654,8 +699,7 @@ impl ReplayLog {
         let g = &mut *guard;
         read_incremental_lines(&self.path, &mut g.cur, |ev| match ev {
             None => {
-                g.entries.clear();
-                g.order.clear();
+                g.index.clear();
                 g.disk_lines = 0;
                 g.append_file = None;
             }
@@ -664,14 +708,8 @@ impl ReplayLog {
                     g.disk_lines += 1;
                 }
                 if let Some((k, v)) = parse_replay_line(l) {
-                    insert_active_entry(
-                        &mut g.entries,
-                        &mut g.order,
-                        k,
-                        v.saturating_add(self.offset),
-                        now,
-                        self.max_entries,
-                    );
+                    g.index
+                        .insert(k, v.saturating_add(self.offset), now, self.max_entries);
                 }
             }
         })?;
@@ -682,14 +720,8 @@ impl ReplayLog {
             return Err(io_err(ErrorKind::InvalidInput, "invalid replay key"));
         }
         self.with_locked(now, |g| {
-            while g.order.peek().is_some_and(|Reverse((e, _))| *e < now) {
-                if let Some(Reverse((e, k))) = g.order.pop()
-                    && g.entries.get(&k) == Some(&e)
-                {
-                    g.entries.remove(&k);
-                }
-            }
-            if g.entries.get(key).is_some_and(|&exp| exp >= now) {
+            g.index.prune_expired(now);
+            if g.index.is_live(key, now) {
                 return Ok(false);
             }
             if g.append_file.is_none() {
@@ -715,10 +747,10 @@ impl ReplayLog {
             g.cur.off += line.len() as u64;
             g.cur.needs_newline = false;
             g.disk_lines += 1;
-            g.insert_active(key, expiry, now, self.max_entries);
+            g.index.insert(key, expiry, now, self.max_entries);
             if g.disk_lines >= self.compact_threshold
-                && (g.disk_lines >= g.entries.len().saturating_mul(2)
-                    || g.entries.len() > self.max_entries)
+                && (g.disk_lines >= g.index.len().saturating_mul(2)
+                    || g.index.len() > self.max_entries)
             {
                 g.compact_file(&self.path, now, self.offset)?;
             }
@@ -731,7 +763,7 @@ impl ReplayLog {
     pub fn active_count(&self, now: i64) -> usize {
         self.inner
             .lock()
-            .map(|g| g.entries.values().filter(|&&e| e >= now).count())
+            .map(|g| g.index.active_count(now))
             .unwrap_or(0)
     }
 }
