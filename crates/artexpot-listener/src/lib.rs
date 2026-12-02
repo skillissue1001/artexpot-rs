@@ -35,6 +35,7 @@ pub const HELLO_HEADER_LEN: usize = 25;
 pub const HELLO_WINDOW_SECS: i64 = 120;
 pub const DEFAULT_PROBE_HOLD_SECS: u64 = 20;
 pub const DEFAULT_MAX_CONNS: usize = 512;
+pub const MAX_CONNS_LIMIT: usize = 65_536;
 pub const MAX_TRANSCRIPT_BYTES: usize = 4 << 20;
 pub const DEFAULT_REPLAY_COMPACT_THRESHOLD: usize = 4096;
 const DEFAULT_REPLAY_MAX_ENTRIES: usize = 100_000;
@@ -453,6 +454,12 @@ pub async fn serve(
     acceptor: TlsAcceptor,
     cfg: Arc<ListenerConfig>,
 ) -> io::Result<()> {
+    if cfg.max_conns == 0 || cfg.max_conns > MAX_CONNS_LIMIT {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("max_conns must be in 1..={MAX_CONNS_LIMIT}"),
+        ));
+    }
     cfg.close_stale();
     let sem = Arc::new(Semaphore::new(cfg.max_conns));
     loop {

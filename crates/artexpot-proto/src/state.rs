@@ -296,7 +296,7 @@ pub fn ip_in_cidrs(ip: IpAddr, nets: &[IpNet]) -> bool {
             .unwrap_or(IpAddr::V6(v6)),
         v4 => v4,
     };
-    nets.iter().any(|n| n.contains(&norm) || n.contains(&ip))
+    nets.iter().any(|n| n.contains(&norm))
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FileStamp {
@@ -454,11 +454,38 @@ pub fn read_jsonl_tail_file(path: &Path, limit: usize) -> io::Result<Vec<Value>>
     Ok(prev)
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 struct FileCursor {
+    file: Option<File>,
     dev: u64,
     ino: u64,
     off: u64,
+    needs_newline: bool,
+}
+impl FileCursor {
+    fn open_at_eof(path: &Path, needs_newline: bool) -> io::Result<Self> {
+        let f = File::open(path)?;
+        let m = f.metadata()?;
+        Ok(Self {
+            dev: m.dev(),
+            ino: m.ino(),
+            off: m.len(),
+            file: Some(f),
+            needs_newline,
+        })
+    }
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
+}
+fn file_needs_leading_newline(f: &mut File) -> io::Result<bool> {
+    if f.seek(SeekFrom::End(0))? == 0 {
+        return Ok(false);
+    }
+    f.seek(SeekFrom::End(-1))?;
+    let mut last = [0u8; 1];
+    f.read_exact(&mut last)?;
+    Ok(last[0] != b'\n')
 }
 fn read_incremental_lines(
     path: &Path,
@@ -468,33 +495,49 @@ fn read_incremental_lines(
     let m = match fs::metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == ErrorKind::NotFound => {
-            *cur = FileCursor::default();
+            cur.reset();
             on_ev(None);
             return Ok(());
         }
         Err(e) => return Err(e),
     };
-    if m.dev() != cur.dev || m.ino() != cur.ino || m.len() < cur.off {
+    let same_file =
+        cur.file.is_some() && m.dev() == cur.dev && m.ino() == cur.ino && m.len() >= cur.off;
+    if !same_file {
+        let f = File::open(path)?;
+        let fm = f.metadata()?;
         *cur = FileCursor {
-            dev: m.dev(),
-            ino: m.ino(),
+            dev: fm.dev(),
+            ino: fm.ino(),
             off: 0,
+            file: Some(f),
+            needs_newline: false,
         };
         on_ev(None);
+        if fm.len() == 0 {
+            return Ok(());
+        }
     } else if m.len() == cur.off {
         return Ok(());
     }
-    let mut f = File::open(path)?;
-    f.seek(SeekFrom::Start(cur.off))?;
-    let (mut reader, mut line) = (BufReader::new(f), String::new());
-    while {
-        line.clear();
-        reader.read_line(&mut line)? > 0
-    } {
-        cur.off += line.len() as u64;
-        on_ev(Some(&line));
+    let res = (|| -> io::Result<()> {
+        let f = cur.file.as_mut().unwrap();
+        f.seek(SeekFrom::Start(cur.off))?;
+        let (mut reader, mut line) = (BufReader::new(f), String::new());
+        while {
+            line.clear();
+            reader.read_line(&mut line)? > 0
+        } {
+            cur.off += line.len() as u64;
+            cur.needs_newline = !line.ends_with('\n');
+            on_ev(Some(&line));
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        cur.reset();
     }
-    Ok(())
+    res
 }
 
 /// Lines are `"{key} {expiry - stored_offset}"`, the format earlier releases wrote: the listener stores the
@@ -519,24 +562,44 @@ struct ReplayInner {
 fn parse_replay_line(line: &str) -> Option<(&str, i64)> {
     let mut p = line.split_whitespace();
     let (k, v) = (p.next()?, p.next()?);
+    if p.next().is_some() {
+        return None;
+    }
     v.parse().ok().map(|v| (k, v))
+}
+fn insert_active_entry(
+    entries: &mut HashMap<Box<str>, i64>,
+    order: &mut VecDeque<(i64, Box<str>)>,
+    key: &str,
+    exp: i64,
+    now: i64,
+    max_entries: usize,
+) {
+    if exp < now {
+        return;
+    }
+    let k: Box<str> = key.into();
+    entries.insert(k.clone(), exp);
+    order.push_back((exp, k));
+    while entries.len() > max_entries {
+        let Some((e, k)) = order.pop_front() else {
+            break;
+        };
+        if entries.get(&k) == Some(&e) {
+            entries.remove(&k);
+        }
+    }
 }
 impl ReplayInner {
     fn insert_active(&mut self, key: &str, exp: i64, now: i64, max_entries: usize) {
-        if exp < now {
-            return;
-        }
-        let k: Box<str> = key.into();
-        self.entries.insert(k.clone(), exp);
-        self.order.push_back((exp, k));
-        while self.entries.len() > max_entries {
-            let Some((e, k)) = self.order.pop_front() else {
-                break;
-            };
-            if self.entries.get(&k) == Some(&e) {
-                self.entries.remove(&k);
-            }
-        }
+        insert_active_entry(
+            &mut self.entries,
+            &mut self.order,
+            key,
+            exp,
+            now,
+            max_entries,
+        );
     }
     fn compact_file(&mut self, path: &Path, now: i64, offset: i64) -> io::Result<usize> {
         self.entries.retain(|_, exp| *exp >= now);
@@ -548,13 +611,7 @@ impl ReplayInner {
         }
         write_bytes_atomic(path, buf.as_bytes(), 0o600)?;
         (self.append_file, self.disk_lines) = (None, self.entries.len());
-        if let Ok(m) = fs::metadata(path) {
-            self.cur = FileCursor {
-                dev: m.dev(),
-                ino: m.ino(),
-                off: m.len(),
-            };
-        }
+        self.cur = FileCursor::open_at_eof(path, false).unwrap_or_default();
         Ok(self.entries.len())
     }
 }
@@ -578,7 +635,7 @@ impl ReplayLog {
         };
         if log.existed_on_load {
             log.with_locked(now, |g| {
-                if g.disk_lines > g.entries.len() {
+                if g.disk_lines > g.entries.len() || g.cur.needs_newline {
                     let _ = g.compact_file(&log.path, now, log.offset);
                 }
                 Ok(())
@@ -598,12 +655,12 @@ impl ReplayLog {
         f: impl FnOnce(&mut ReplayInner) -> io::Result<R>,
     ) -> io::Result<R> {
         let _flock = FileLock::acquire(&self.lock_path)?;
-        let mut g = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| io::Error::other("replay lock poisoned"))?;
-        let mut cur = g.cur;
-        read_incremental_lines(&self.path, &mut cur, |ev| match ev {
+        let g = &mut *guard;
+        read_incremental_lines(&self.path, &mut g.cur, |ev| match ev {
             None => {
                 g.entries.clear();
                 g.order.clear();
@@ -611,17 +668,25 @@ impl ReplayLog {
                 g.append_file = None;
             }
             Some(l) => {
-                if let Some((k, v)) = parse_replay_line(l) {
+                if !l.trim().is_empty() {
                     g.disk_lines += 1;
-                    g.insert_active(k, v.saturating_add(self.offset), now, self.max_entries);
+                }
+                if let Some((k, v)) = parse_replay_line(l) {
+                    insert_active_entry(
+                        &mut g.entries,
+                        &mut g.order,
+                        k,
+                        v.saturating_add(self.offset),
+                        now,
+                        self.max_entries,
+                    );
                 }
             }
         })?;
-        g.cur = cur;
-        f(&mut g)
+        f(g)
     }
     pub fn record(&self, key: &str, expiry: i64, now: i64) -> io::Result<bool> {
-        if key.is_empty() || key.bytes().any(|b| b.is_ascii_whitespace()) {
+        if key.is_empty() || key.chars().any(char::is_whitespace) {
             return Err(io_err(ErrorKind::InvalidInput, "invalid replay key"));
         }
         self.with_locked(now, |g| {
@@ -642,21 +707,21 @@ impl ReplayLog {
                     .append(true)
                     .mode(0o600)
                     .open(&self.path)?;
-                let m = f.metadata()?;
-                g.cur = FileCursor {
-                    dev: m.dev(),
-                    ino: m.ino(),
-                    off: m.len(),
-                };
+                if g.cur.file.is_none() {
+                    g.cur = FileCursor::open_at_eof(&self.path, false)?;
+                }
                 g.append_file = Some(f);
             }
-            let line = format!("{key} {}\n", expiry.saturating_sub(self.offset));
+            let prefix = if g.cur.needs_newline { "\n" } else { "" };
+            let line = format!("{prefix}{key} {}\n", expiry.saturating_sub(self.offset));
             let f = g.append_file.as_mut().unwrap();
             if let Err(e) = f.write_all(line.as_bytes()).and_then(|()| f.sync_data()) {
                 g.append_file = None;
+                g.cur.reset();
                 return Err(e);
             }
             g.cur.off += line.len() as u64;
+            g.cur.needs_newline = false;
             g.disk_lines += 1;
             g.insert_active(key, expiry, now, self.max_entries);
             if g.disk_lines >= self.compact_threshold
@@ -904,17 +969,19 @@ impl StateStore {
         dh_secret_from_hex(&dh.s).map_err(|_| StateError::InvalidHex("dh.json s".into()))
     }
     pub fn sync_seen_a(&self, cache: &mut SeenACache) -> Result<(), StateError> {
-        let mut cur = cache.cur;
-        read_incremental_lines(&self.v2_dir.join("hsA.txt"), &mut cur, |ev| match ev {
-            None => cache.hashes.clear(),
-            Some(l) => {
-                let mut d = [0u8; 32];
-                if hex::decode_to_slice(l.trim(), &mut d).is_ok() {
-                    cache.hashes.insert(d);
+        read_incremental_lines(
+            &self.v2_dir.join("hsA.txt"),
+            &mut cache.cur,
+            |ev| match ev {
+                None => cache.hashes.clear(),
+                Some(l) => {
+                    let mut d = [0u8; 32];
+                    if hex::decode_to_slice(l.trim(), &mut d).is_ok() {
+                        cache.hashes.insert(d);
+                    }
                 }
-            }
-        })?;
-        cache.cur = cur;
+            },
+        )?;
         Ok(())
     }
     pub fn load_seen_a(&self) -> Result<HashSet<String>, StateError> {
@@ -925,10 +992,16 @@ impl StateStore {
     pub fn append_seen_a(&self, hash_hex: &str) -> Result<(), StateError> {
         let mut f = OpenOptions::new()
             .create(true)
+            .read(true)
             .append(true)
             .mode(0o600)
             .open(self.v2_dir.join("hsA.txt"))?;
-        writeln!(f, "{hash_hex}")?;
+        let prefix = if file_needs_leading_newline(&mut f)? {
+            "\n"
+        } else {
+            ""
+        };
+        f.write_all(format!("{prefix}{hash_hex}\n").as_bytes())?;
         Ok(f.sync_data()?)
     }
     pub fn append_seen_a_cached(
@@ -938,12 +1011,8 @@ impl StateStore {
         hash_hex: &str,
     ) -> Result<(), StateError> {
         self.append_seen_a(hash_hex)?;
-        if let Ok(m) = fs::metadata(self.v2_dir.join("hsA.txt")) {
-            cache.cur = FileCursor {
-                dev: m.dev(),
-                ino: m.ino(),
-                off: m.len(),
-            };
+        if let Ok(cur) = FileCursor::open_at_eof(&self.v2_dir.join("hsA.txt"), false) {
+            cache.cur = cur;
         }
         cache.hashes.insert(*digest);
         Ok(())

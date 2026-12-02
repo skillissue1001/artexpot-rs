@@ -68,17 +68,25 @@ impl Inner {
     fn evict_expired(&mut self, now: f64) -> Vec<(String, String, u64)> {
         let now_ms = (now * 1000.0) as u64;
         let mut dropped = Vec::new();
+        let mut requeue = Vec::new();
         while let Some(&Reverse((exp_ms, k))) = self.expiry_heap.peek() {
             if exp_ms > now_ms {
                 break;
             }
             self.expiry_heap.pop();
-            if self.sessions.get(&k).is_some_and(|s| now > s.end + 120.0)
-                && let Some(d) = self.sessions.remove(&k)
-            {
-                self.result_writes.retain(|(s, _), _| *s != k);
-                dropped.push((hex::encode(k), d.canary, d.polls));
+            match self.sessions.get(&k) {
+                Some(s) if now > s.end + 120.0 => {
+                    if let Some(d) = self.sessions.remove(&k) {
+                        self.result_writes.retain(|(s, _), _| *s != k);
+                        dropped.push((hex::encode(k), d.canary, d.polls));
+                    }
+                }
+                Some(_) => requeue.push(Reverse((exp_ms, k))),
+                None => {}
             }
+        }
+        for item in requeue {
+            self.expiry_heap.push(item);
         }
         dropped
     }
@@ -251,6 +259,10 @@ impl SessionEngine {
                 self.log_hs_refused("unregistered", true, &can, src, ua, json!({}));
                 return None;
             };
+            // Persist h(A) after stale/gate/unregistered checks (INV-PROTO-08) and before expiry/used checks so refused frames cannot replay after register --force.
+            self.store
+                .append_seen_a_cached(&mut guard.seen_a, &h_a_bytes, &h_a)
+                .ok()?;
             if now >= reg.na {
                 self.log_hs_refused("registration-expired", true, &can, src, ua, json!({}));
                 return None;
@@ -267,9 +279,6 @@ impl SessionEngine {
                 return None;
             }
 
-            self.store
-                .append_seen_a_cached(&mut guard.seen_a, &h_a_bytes, &h_a)
-                .ok()?;
             if let Some(tr) = self.store.trace() {
                 tr.record_action("HandshakeLoad", json!({ "hsPhase": "loaded", "regState": "active", "regGen": reg.generation, "regUsed": reg.used }));
             }
@@ -312,7 +321,7 @@ impl SessionEngine {
             );
             guard
                 .expiry_heap
-                .push(Reverse((((end + 120.0) * 1000.0) as u64, keys.sid)));
+                .push(Reverse((((end + 120.0) * 1000.0).ceil() as u64, keys.sid)));
             (keys, b_bytes, sid_hex, now, end)
         };
 
@@ -739,9 +748,43 @@ mod tests {
                 .handle_frame("POST", &bad_hs, "127.0.0.1", "selftest")
                 .is_none()
         );
+        let (gate_hs, _, _, _) =
+            LoopbackClient::build_handshake("not-a-valid-canary", &s_pub_hex).unwrap();
         assert!(
-            !store.v2_dir().join("hsA.txt").exists(),
-            "unregistered handshake must not write hsA.txt"
+            engine
+                .handle_frame("POST", &gate_hs, "127.0.0.1", "selftest")
+                .is_none()
+        );
+        let s_pub_bytes: [u8; DH_BYTES] = hex::decode(&s_pub_hex).unwrap().try_into().unwrap();
+        let s_pub = validate_dh_public(&s_pub_bytes).unwrap();
+        let (stale_x, stale_a) = generate_dh_keypair();
+        let stale_z = dh_shared(&s_pub, &stale_x);
+        let stale_hello = HandshakeHello {
+            c: "selftest-proto-1".into(),
+            t: "stale".into(),
+            p: None,
+            a: String::new(),
+            e: String::new(),
+            ts: 1.0,
+        };
+        let stale_sealed = seal(
+            &derive_k0(&stale_z, &stale_a),
+            b"hs",
+            &serde_json::to_vec(&stale_hello).unwrap(),
+        );
+        let mut stale_hs = Vec::with_capacity(1 + DH_BYTES + stale_sealed.len());
+        stale_hs.push(0x01);
+        stale_hs.extend_from_slice(&stale_a);
+        stale_hs.extend_from_slice(&stale_sealed);
+        assert!(
+            engine
+                .handle_frame("POST", &stale_hs, "127.0.0.1", "selftest")
+                .is_none()
+        );
+        assert!(
+            !store.v2_dir().join("hsA.txt").exists()
+                && engine.inner.lock().unwrap().seen_a.hashes.is_empty(),
+            "unregistered/gate/stale handshakes must not write hsA.txt or grow seen_a"
         );
 
         let (hs_frame, x_priv, a_bytes, z) =
@@ -1017,5 +1060,41 @@ mod tests {
         )
         .unwrap();
         assert!(engine.handle_frame("POST", &hs, "127.0.0.1", "t").is_none());
+    }
+
+    #[test]
+    fn evict_expired_never_strands_session_on_same_ms_boundary() {
+        let mut inner = Inner {
+            seen_a: SeenACache::default(),
+            sessions: HashMap::new(),
+            expiry_heap: BinaryHeap::new(),
+            result_writes: HashMap::new(),
+        };
+        let sid = [9u8; SID_BYTES];
+        let end = 1_000.000_5_f64;
+        let key = AeadKey::new(&[1u8; 32]);
+        inner.sessions.insert(
+            sid,
+            LiveSession {
+                canary: "selftest-x".into(),
+                c2s: key.clone(),
+                s2c: key,
+                last_q: 0,
+                end,
+                polls: 0,
+            },
+        );
+        inner
+            .expiry_heap
+            .push(Reverse((((end + 120.0) * 1000.0) as u64, sid)));
+        let d1 = inner.evict_expired(1_120.000_2);
+        assert!(d1.is_empty());
+        let d2 = inner.evict_expired(1_000_000.0);
+        assert_eq!(d2.len(), 1);
+        assert_eq!(
+            inner.sessions.len(),
+            0,
+            "session stranded: removed from heap but never from map"
+        );
     }
 }

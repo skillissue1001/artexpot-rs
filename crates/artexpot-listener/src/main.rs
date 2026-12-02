@@ -1,6 +1,7 @@
 use artexpot_listener::{
-    DEFAULT_MAX_CONNS, DEFAULT_PROBE_HOLD_SECS, HELLO_WINDOW_SECS, ListenerConfig, ReplayCache,
-    build_tls_acceptor, generate_self_signed_tls, load_or_create_link_key, parse_allowlist, serve,
+    DEFAULT_MAX_CONNS, DEFAULT_PROBE_HOLD_SECS, HELLO_WINDOW_SECS, ListenerConfig, MAX_CONNS_LIMIT,
+    ReplayCache, build_tls_acceptor, generate_self_signed_tls, load_or_create_link_key,
+    parse_allowlist, serve,
 };
 use clap::Parser;
 use std::{
@@ -24,7 +25,11 @@ struct Args {
     probe_hold_secs: u64,
     #[arg(long, default_value_t = 30)]
     passive_linger_secs: u64,
-    #[arg(long, default_value_t = DEFAULT_MAX_CONNS)]
+    #[arg(
+        long,
+        default_value_t = DEFAULT_MAX_CONNS,
+        value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..=MAX_CONNS_LIMIT as u64)
+    )]
     max_conns: usize,
 }
 
@@ -80,5 +85,23 @@ mod tests {
         assert_eq!(def.max_conns, 512);
         let custom = Args::try_parse_from(["artexpot-listener", "--max-conns", "17"]).unwrap();
         assert_eq!(custom.max_conns, 17);
+    }
+
+    #[test]
+    fn cli_max_conns_rejects_out_of_range() {
+        assert!(Args::try_parse_from(["artexpot-listener", "--max-conns", "0"]).is_err());
+        assert!(Args::try_parse_from(["artexpot-listener", "--max-conns", "65537"]).is_err());
+        assert_eq!(
+            Args::try_parse_from(["artexpot-listener", "--max-conns", "1"])
+                .unwrap()
+                .max_conns,
+            1
+        );
+        assert_eq!(
+            Args::try_parse_from(["artexpot-listener", "--max-conns", "65536"])
+                .unwrap()
+                .max_conns,
+            65_536
+        );
     }
 }
