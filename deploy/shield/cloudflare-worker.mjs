@@ -2,16 +2,17 @@
 // Keep `workers_dev = false` in wrangler.toml so *.workers.dev is never exposed.
 
 const TEXT_ENCODER = new TextEncoder();
-const TEXT_DECODER = new TextDecoder();
+const FATAL_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
 const HEX_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0"));
 
 const MAX_BEACON_BYTES = 4096;
+const MAX_PROBE_PATHS = 512;
 const MAX_CACHE = 16;
 
 const BAD_RAW_RE = /[\x00-\x1f\x7f\\]|%(?:00|2[ef]|5c)/i;
 const BAD_DEC_RE = /[\x00-\x1f\x7f\\]/;
 const DOT_SEG_RE = /(?:^|\/)\.\.?(?:\/|$)/;
-
+const BAD_ROUTE_CONFIG_RE = /\.\.|[%?#\\"'<>]|[\x00-\x1f\x7f]|\s/;
 const DEFAULT_PROBE_PATHS = Object.freeze([
   "/.env", "/.env.local", "/.env.production", "/.git/config",
   "/.aws/credentials", "/backup.sql", "/wp-config.php", "/phpinfo.php",
@@ -45,31 +46,74 @@ const DECISION_PUBLIC_ROUTE = Object.freeze({ kind: "origin", reason: "public_ro
 
 const isWellKnownPath = (c) =>
   c === "/.well-known" || c.startsWith("/.well-known/") || c === "/robots.txt";
-const isProtectedRealPath = (c) => c === "/" || isWellKnownPath(c);
-const isUnsafeControlPath = (c) =>
-  isProtectedRealPath(c) || c.startsWith("/robots.txt/") || c === "/internal" || c.startsWith("/internal/");
+const isReservedRoutePath = (c) =>
+  c === "/" || isWellKnownPath(c) || c.startsWith("/robots.txt/") || c.startsWith("/internal");
 
-export function canonicalizePath(rawPathname) {
-  if (typeof rawPathname !== "string" || rawPathname.charCodeAt(0) !== 47 || BAD_RAW_RE.test(rawPathname)) {
+function hexVal(b) {
+  if (b >= 48 && b <= 57) return b - 48;
+  if (b >= 65 && b <= 70) return b - 55;
+  if (b >= 97 && b <= 102) return b - 87;
+  return -1;
+}
+
+function percentDecodeUtf8(input) {
+  const src = TEXT_ENCODER.encode(input);
+  const out = new Uint8Array(src.length);
+  let j = 0;
+  for (let i = 0; i < src.length; ) {
+    if (src[i] === 37 && i + 2 < src.length) {
+      const hi = hexVal(src[i + 1]);
+      const lo = hexVal(src[i + 2]);
+      if (hi !== -1 && lo !== -1) {
+        out[j++] = (hi << 4) | lo;
+        i += 3;
+        continue;
+      }
+    }
+    out[j++] = src[i++];
+  }
+  try {
+    return FATAL_UTF8_DECODER.decode(out.subarray(0, j));
+  } catch {
     return null;
   }
-  let path = rawPathname;
+}
+
+export function canonicalizePath(rawPathname) {
+  if (typeof rawPathname !== "string") return null;
+  const q = rawPathname.indexOf("?");
+  const h = rawPathname.indexOf("#");
+  let end = rawPathname.length;
+  if (q !== -1 && q < end) end = q;
+  if (h !== -1 && h < end) end = h;
+  const pathOnly = end === rawPathname.length ? rawPathname : rawPathname.slice(0, end);
+  if (pathOnly.charCodeAt(0) !== 47 || BAD_RAW_RE.test(pathOnly)) return null;
+  let path = pathOnly;
   if (path.includes("%")) {
-    try {
-      path = decodeURIComponent(path);
-    } catch {
-      return null;
-    }
-    if (BAD_DEC_RE.test(path)) return null;
+    path = percentDecodeUtf8(path);
+    if (path === null || BAD_DEC_RE.test(path)) return null;
   }
   if (DOT_SEG_RE.test(path)) return null;
   return path.includes("//") ? path.replace(/\/{2,}/g, "/") : path;
 }
 
-function safeControlPath(value, fallback, trailingSlash = false) {
-  if (typeof value !== "string") return fallback;
-  const canonical = canonicalizePath(trailingSlash && !value.endsWith("/") ? `${value}/` : value);
-  return canonical && !isUnsafeControlPath(canonical) ? canonical : fallback;
+function validateRoutePath(value, trailingSlash = false) {
+  if (typeof value !== "string" || value.charCodeAt(0) !== 47 || BAD_ROUTE_CONFIG_RE.test(value)) {
+    return null;
+  }
+  const candidate = trailingSlash && !value.endsWith("/") ? `${value}/` : value;
+  if (isReservedRoutePath(candidate)) return null;
+  const canonical = canonicalizePath(candidate);
+  return canonical && !isReservedRoutePath(canonical) ? canonical : null;
+}
+
+function pathPrefixMatches(canonical, probe) {
+  const base = probe.replace(/\/+$/, "");
+  return (
+    base.length > 0 &&
+    (canonical === base ||
+      (canonical.length > base.length && canonical.charCodeAt(base.length) === 47 && canonical.startsWith(base)))
+  );
 }
 
 function compileConfig(rawRoutes, rawTimeout, rawPrecheck) {
@@ -81,15 +125,14 @@ function compileConfig(rawRoutes, rawTimeout, rawPrecheck) {
         if (parsed.probeMode === "exact" || parsed.probeMode === "path") {
           cfg.probeMode = parsed.probeMode;
         }
-        if (Array.isArray(parsed.probePaths)) {
-          cfg.probePaths = Object.freeze(
-            parsed.probePaths.map(canonicalizePath).filter((c) => c && !isProtectedRealPath(c))
-          );
+        if (Array.isArray(parsed.probePaths) && parsed.probePaths.length <= MAX_PROBE_PATHS) {
+          const valid = parsed.probePaths.map((p) => validateRoutePath(p)).filter(Boolean);
+          if (valid.length > 0) cfg.probePaths = Object.freeze(valid);
         }
-        cfg.journeyPrefix = safeControlPath(parsed.journeyPrefix, cfg.journeyPrefix, true);
-        cfg.sensorPath = safeControlPath(parsed.sensorPath, cfg.sensorPath);
-        cfg.sensorMapPath = safeControlPath(parsed.sensorMapPath, cfg.sensorMapPath);
-        cfg.beaconPath = safeControlPath(parsed.beaconPath, cfg.beaconPath);
+        cfg.journeyPrefix = validateRoutePath(parsed.journeyPrefix, true) || cfg.journeyPrefix;
+        cfg.sensorPath = validateRoutePath(parsed.sensorPath) || cfg.sensorPath;
+        cfg.sensorMapPath = validateRoutePath(parsed.sensorMapPath) || cfg.sensorMapPath;
+        cfg.beaconPath = validateRoutePath(parsed.beaconPath) || cfg.beaconPath;
       }
     } catch {
       // Fail-safe: keep default route fields on malformed SHIELD_ROUTES_JSON
@@ -156,9 +199,7 @@ export function classifyEdgeRoute(request, cfg) {
       ? cfg.probePathSet instanceof Set
         ? cfg.probePathSet.has(canonical)
         : cfg.probePaths.includes(canonical)
-      : cfg.probePaths.some(
-          (p) => canonical === p || (canonical.length > p.length && canonical.charCodeAt(p.length) === 47 && canonical.startsWith(p))
-        );
+      : cfg.probePaths.some((p) => pathPrefixMatches(canonical, p));
   return matched ? { kind: "shield_decoy", canonical } : DECISION_PUBLIC_ROUTE;
 }
 
@@ -223,8 +264,8 @@ async function prepareShieldHeaders(request, env, method, path) {
   return headers;
 }
 
-async function readBoundedText(request, maxBytes = MAX_BEACON_BYTES) {
-  if (!request.body?.getReader) return "";
+async function readBoundedBytes(request, maxBytes = MAX_BEACON_BYTES) {
+  if (!request.body?.getReader) return new Uint8Array(0);
   const reader = request.body.getReader();
   const chunks = [];
   let total = 0;
@@ -250,17 +291,15 @@ async function readBoundedText(request, maxBytes = MAX_BEACON_BYTES) {
     }
     reader.releaseLock();
   }
-  if (total === 0) return "";
-  let merged = chunks[0];
-  if (chunks.length > 1) {
-    merged = new Uint8Array(total);
-    let offset = 0;
-    for (const chunk of chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
+  if (total === 0) return new Uint8Array(0);
+  if (chunks.length === 1) return chunks[0];
+  const merged = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
   }
-  return truncated ? new TextDecoder().decode(merged, { stream: true }) : TEXT_DECODER.decode(merged);
+  return merged;
 }
 
 async function fetchWithTimeout(fetchImpl, url, init, timeoutMs) {
@@ -312,20 +351,21 @@ export async function handleRequest(request, env = {}, fetchImpl = globalThis.fe
   }
 
   const method = request.method.toUpperCase();
-  const headers = await prepareShieldHeaders(request, env, method, decision.canonical);
+  const wireUrl = new URL(`${shieldOrigin}${extractRawPathname(request.url)}`);
+  const headers = await prepareShieldHeaders(request, env, method, wireUrl.pathname);
   const init = { method, headers };
 
   if (decision.kind === "shield_beacon") {
     headers.set("content-type", "application/json");
     try {
-      init.body = await readBoundedText(request, MAX_BEACON_BYTES);
+      init.body = await readBoundedBytes(request, MAX_BEACON_BYTES);
     } catch {
-      init.body = "{}";
+      init.body = TEXT_ENCODER.encode("{}");
     }
   }
 
   try {
-    const shieldResp = await fetchWithTimeout(fetchImpl, `${shieldOrigin}${decision.canonical}`, init, cfg.timeoutMs);
+    const shieldResp = await fetchWithTimeout(fetchImpl, wireUrl.href, init, cfg.timeoutMs);
     if (shieldResp.status >= 500 || shieldResp.headers.get("x-shield-decision") === "pass-real") {
       return degradeDecoyNotFound();
     }

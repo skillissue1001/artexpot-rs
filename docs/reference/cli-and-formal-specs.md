@@ -103,6 +103,6 @@ cargo test -p artexpot-shield --test mbt_waf_block_sink --test mbt_shield_trust
 | Check Name | Coverage |
 | --- | --- |
 | `Formal Verification (TLA+ / everystate)` | Runs `sh specs/verify.sh` and `(cd docs/walkthrough && sha256sum -c SHA256SUMS)` |
-| `Rust Clippy, Tests & Live Trace Conformance` | Runs `cargo clippy --workspace --all-targets -- -D warnings`, workspace tests + live `everystate conform` checks, and `node --test deploy/shield/cloudflare-worker.test.mjs` |
+| `Rust Clippy, Tests & Live Trace Conformance` | Runs `cargo clippy --workspace --all-targets -- -D warnings`, `cargo build --workspace --bins`, `cargo test --workspace` (including live `everystate conform` checks), and `node --test deploy/shield/cloudflare-worker.test.mjs deploy/shield/regress-history.test.mjs` |
 | `Dependency Security Audit (cargo-audit)` | Audits `Cargo.lock` against the RustSec advisory database |
 | `Docker Build, Live Stack & Edge Adapter Smoke Tests` | Builds all 5 Dockerfile targets, runs live container smoke tests (including Shield trust boundary, S3-to-Shield escalation, and hot-reload), and tests live Nginx and Caddy edge adapters |

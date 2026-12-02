@@ -451,8 +451,8 @@ test("oversized beacon body stream is bounded to 4096 bytes and cancels remainin
     mockFetch
   );
   assert.equal(resp.status, 204);
-  assert.equal(typeof forwardedBody, "string");
-  assert.equal(Buffer.byteLength(forwardedBody, "utf8"), 4096);
+  assert.ok(forwardedBody instanceof Uint8Array);
+  assert.equal(forwardedBody.byteLength, 4096);
   assert.equal(streamCanceled, true);
   assert.ok(chunksPulled <= 5, `expected bounded pulls <= 5, got ${chunksPulled}`);
 });
@@ -525,4 +525,191 @@ test("module-scope config and CryptoKey caches produce identical valid HMAC acro
     "sha256=bf3ffbf10b48377509d4ff03af1b9be1ac86ea625f372f578e3db1a3c01b4cad"
   );
   assert.equal(sig1, sig2);
+});
+
+test("edge HMAC signs exact wire pathname for non-ASCII, spaces, and encoded delimiters", async () => {
+  const secret = "edge-wire-parity-secret";
+  const clientIp = "203.0.113.7";
+  const env = {
+    SHIELD_ORIGIN: "https://shield.internal",
+    SHIELD_EDGE_SECRET: secret,
+    SHIELD_ROUTES_JSON: JSON.stringify({ probePaths: ["/.env", "/données.sql"] }),
+  };
+  const cases = [
+    ["/.env", "/.env"],
+    ["/donn%C3%A9es.sql", "/donn%C3%A9es.sql"],
+    ["/__shield/j/a%20b", "/__shield/j/a%20b"],
+    ["/__shield/j/caf%C3%A9", "/__shield/j/caf%C3%A9"],
+    ["/__shield/j/a%3fb", "/__shield/j/a%3fb"],
+    ["/__shield/j/%252e", "/__shield/j/%252e"],
+  ];
+  for (const [rawPath, expectedWirePath] of cases) {
+    let captured = null;
+    const resp = await handleRequest(
+      new Request(`https://site.example${rawPath}`, {
+        method: "GET",
+        headers: { "cf-connecting-ip": clientIp },
+      }),
+      env,
+      async (input, init) => {
+        captured = { url: typeof input === "string" ? input : input.url, headers: new Headers(init.headers) };
+        return new Response("DECOY\n", { status: 200, headers: { "x-shield-decision": "decoy-200" } });
+      }
+    );
+    assert.equal(resp.status, 200, `${rawPath}: expected 200`);
+    assert.ok(captured, `${rawPath}: expected request forwarded to Shield`);
+    const wireUrl = new URL(captured.url);
+    assert.equal(wireUrl.search, "", `${rawPath}: wire URL must not split query on encoded delimiter`);
+    assert.equal(wireUrl.hash, "", `${rawPath}: wire URL must not split hash on encoded delimiter`);
+    assert.equal(wireUrl.pathname, expectedWirePath, `${rawPath}: unexpected wire pathname`);
+    const ts = captured.headers.get("x-shield-edge-ts");
+    const nonce = captured.headers.get("x-shield-nonce");
+    const sig = captured.headers.get("x-shield-edge-sig");
+    const expectedSig = await computeEdgeSignature(secret, ts, nonce, "GET", wireUrl.pathname, clientIp, false);
+    assert.equal(sig, expectedSig, `${rawPath}: HMAC must sign exact wire pathname ${wireUrl.pathname}`);
+  }
+});
+
+test("classifyEdgeRoute matches Rust RouteClassifier across full 70-row golden corpus", () => {
+  const exactCfg = loadConfig({});
+  const pathCfg = loadConfig({
+    SHIELD_ROUTES_JSON: JSON.stringify({
+      probeMode: "path",
+      probePaths: [...DEFAULT_CONFIG.probePaths, "/wp-admin/", "/.git"],
+    }),
+  });
+  // Exact Rust RouteClassifier oracle outputs (35 paths x {exact, path} = 70 rows).
+  const corpus = [
+    ["/.env", "SHIELD", "SHIELD"],
+    ["/%2eenv", "REAL", "REAL"],
+    ["/.%65nv", "SHIELD", "SHIELD"],
+    ["/.ENV", "REAL", "REAL"],
+    ["//.env", "SHIELD", "SHIELD"],
+    ["/.env/", "REAL", "SHIELD"],
+    ["/a/../.env", "REAL", "REAL"],
+    ["/%2e%2e/.env", "REAL", "REAL"],
+    ["/.git%2fconfig", "REAL", "REAL"],
+    ["/.env%00", "REAL", "REAL"],
+    ["/.env%3f", "REAL", "REAL"],
+    ["/.env%2f", "REAL", "REAL"],
+    ["/__shield/j/abc", "SHIELD", "SHIELD"],
+    ["/__shield/j/%zz", "SHIELD", "SHIELD"],
+    ["/__shield/j/%", "SHIELD", "SHIELD"],
+    ["/__shield/j/a%20b", "SHIELD", "SHIELD"],
+    ["/__shield/j/caf%C3%A9", "SHIELD", "SHIELD"],
+    ["/__shield/j/a%3fb", "SHIELD", "SHIELD"],
+    ["/__shield/j/%252e", "SHIELD", "SHIELD"],
+    ["/__shield/j/", "REAL", "REAL"],
+    ["/__shield/j", "REAL", "REAL"],
+    ["/__shield/watch.js", "SHIELD", "SHIELD"],
+    ["/__shield/WATCH.JS", "REAL", "REAL"],
+    ["/__shield/watch.js.map", "SHIELD", "SHIELD"],
+    ["/wp-admin", "REAL", "SHIELD"],
+    ["/wp-admin/", "REAL", "SHIELD"],
+    ["/wp-admin/index.php", "REAL", "SHIELD"],
+    ["/wp-admin2", "REAL", "REAL"],
+    ["/robots.txt/x", "REAL", "REAL"],
+    ["/.well-known/x", "REAL", "REAL"],
+    ["/internal/shield/check", "REAL", "REAL"],
+    ["/pricing", "REAL", "REAL"],
+    ["/%E2%82%AC", "REAL", "REAL"],
+    ["/%ff", "REAL", "REAL"],
+    ["/.git/%zz", "REAL", "SHIELD"],
+  ];
+  for (const [mode, cfg, idx] of [
+    ["exact", exactCfg, 1],
+    ["path", pathCfg, 2],
+  ]) {
+    for (const row of corpus) {
+      const rawPath = row[0];
+      const expected = row[idx];
+      const rawReq = { method: "GET", url: `https://site.example${rawPath}`, headers: new Headers() };
+      const d = classifyEdgeRoute(rawReq, cfg);
+      const actual = d.kind === "origin" ? "REAL" : "SHIELD";
+      assert.equal(actual, expected, `${mode} ${rawPath}: expected ${expected}, got ${d.kind}:${d.canonical || d.reason}`);
+    }
+  }
+});
+
+test("loadConfig rejects all Rust-reserved routes and forbidden chars across every route field", async () => {
+  const cfg = loadConfig({
+    SHIELD_ROUTES_JSON: JSON.stringify({
+      probePaths: [
+        "/.env",
+        "/internal/shield/status",
+        "/robots.txt/x",
+        "/internalx",
+        "/bad?query",
+        "/bad#hash",
+        "/bad space",
+        "/bad%20pct",
+        "/bad\"quote",
+      ],
+      journeyPrefix: "/internals/",
+      sensorPath: "/internal-watch.js",
+      sensorMapPath: "/robots.txt/map",
+      beaconPath: "/internal/beacon",
+    }),
+  });
+  assert.deepEqual(cfg.probePaths, ["/.env"]);
+  assert.equal(cfg.journeyPrefix, DEFAULT_CONFIG.journeyPrefix);
+  assert.equal(cfg.sensorPath, DEFAULT_CONFIG.sensorPath);
+  assert.equal(cfg.sensorMapPath, DEFAULT_CONFIG.sensorMapPath);
+  assert.equal(cfg.beaconPath, DEFAULT_CONFIG.beaconPath);
+
+  // All-invalid probePaths must fall back to defaults rather than becoming silently empty.
+  const fallbackCfg = loadConfig({
+    SHIELD_ROUTES_JSON: JSON.stringify({
+      probePaths: ["/internal/shield/status", "/robots.txt/x", "/internalx"],
+    }),
+  });
+  assert.deepEqual(fallbackCfg.probePaths, DEFAULT_CONFIG.probePaths);
+
+  // Reserved /internal/shield/status must pass to origin, never Shield.
+  const forwardedTo = [];
+  const resp = await handleRequest(
+    new Request("https://site.example/internal/shield/status"),
+    {
+      SHIELD_ORIGIN: "https://shield.internal",
+      SHIELD_ROUTES_JSON: JSON.stringify({ probePaths: ["/.env", "/internal/shield/status"] }),
+    },
+    async (u) => {
+      forwardedTo.push(typeof u === "string" ? u : `ORIGIN ${u.url}`);
+      return new Response("origin-ok", { status: 200 });
+    }
+  );
+  assert.equal(resp.status, 200);
+  assert.deepEqual(forwardedTo, ["ORIGIN https://site.example/internal/shield/status"]);
+});
+
+test("beacon forwards bounded raw bytes unchanged without UTF-8 expansion", async () => {
+  const cases = [
+    ["4096 x 0xFF", new Uint8Array(4096).fill(0xff), new Uint8Array(4096).fill(0xff)],
+    ["4095 x 0xFF", new Uint8Array(4095).fill(0xff), new Uint8Array(4095).fill(0xff)],
+    ["5000 x 0xFF truncated", new Uint8Array(5000).fill(0xff), new Uint8Array(4096).fill(0xff)],
+    [
+      "2048 x UTF-8 é",
+      Uint8Array.from({ length: 4096 }, (_, i) => (i % 2 ? 0xa9 : 0xc3)),
+      Uint8Array.from({ length: 4096 }, (_, i) => (i % 2 ? 0xa9 : 0xc3)),
+    ],
+  ];
+  for (const [label, input, expected] of cases) {
+    let forwarded = null;
+    const resp = await handleRequest(
+      new Request("https://site.example/__shield/beacon", {
+        method: "POST",
+        body: input,
+        headers: { "cf-connecting-ip": "203.0.113.5" },
+      }),
+      { SHIELD_ORIGIN: "https://shield.internal" },
+      async (_u, init) => {
+        forwarded = init.body;
+        return new Response(null, { status: 204 });
+      }
+    );
+    assert.equal(resp.status, 204, `${label}: expected 204`);
+    assert.ok(forwarded instanceof Uint8Array, `${label}: expected Uint8Array body, got ${typeof forwarded}`);
+    assert.equal(forwarded.byteLength, expected.byteLength, `${label}: forwarded byte length mismatch`);
+    assert.equal(Buffer.compare(forwarded, expected), 0, `${label}: forwarded bytes mutated`);
+  }
 });
