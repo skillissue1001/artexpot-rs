@@ -1,5 +1,5 @@
 {
-  "codeSha": "44e81825d86ed262f4c893250bd85a2788a990da",
+  "codeSha": "5eb919da3e9d6cc88cd6aac3891fe53bae7f6ff5",
   "artifacts": {
     "spec": {
       "path": "specs/WafBlockSink.tla",

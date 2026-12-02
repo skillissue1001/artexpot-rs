@@ -6,7 +6,7 @@ UNMUTATED_RC: 0
 UNMUTATED_VERDICT: PASS
 MUTANT_RC: 101
 MUTANT_VERDICT: FAIL
-ELAPSED_SECS: 5.83
+ELAPSED_SECS: 5.38
 
 === FIND ===
             if let Some(existing) = self.local.active_expiry(source, now) {
@@ -20,7 +20,7 @@ ELAPSED_SECS: 5.83
 
 === UNMUTATED OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.96s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.13s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/d09508e38bdd4c8a/out/artexpot_shield-d09508e38bdd4c8a)
 
 running 1 test
@@ -30,7 +30,7 @@ test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 47 filtered out; fin
 
 === MUTANT OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.62s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.82s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/d09508e38bdd4c8a/out/artexpot_shield-d09508e38bdd4c8a)
 
 running 1 test
@@ -40,10 +40,10 @@ failures:
 
 ---- sink::tests::reblock_of_active_source_keeps_first_expiry_on_local_path stdout ----
 
-thread 'sink::tests::reblock_of_active_source_keeps_first_expiry_on_local_path' (299) panicked at crates/artexpot-shield/src/sink.rs:1799:9:
+thread 'sink::tests::reblock_of_active_source_keeps_first_expiry_on_local_path' (298) panicked at crates/artexpot-shield/src/sink.rs:1801:9:
 assertion `left == right` failed
-  left: 1796208257
- right: 1796208017
+  left: 1796209617
+ right: 1796209377
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 

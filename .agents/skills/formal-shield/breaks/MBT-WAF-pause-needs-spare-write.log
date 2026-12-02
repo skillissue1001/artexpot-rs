@@ -6,7 +6,7 @@ UNMUTATED_RC: 0
 UNMUTATED_VERDICT: PASS
 MUTANT_RC: 101
 MUTANT_VERDICT: FAIL
-ELAPSED_SECS: 6.19
+ELAPSED_SECS: 6.16
 
 === FIND ===
         if self.waf_healthy && self.api_writes < self.max_api_writes {
@@ -18,18 +18,18 @@ ELAPSED_SECS: 6.19
 
 === UNMUTATED OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.60s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.73s
      Running tests/mbt_waf_block_sink.rs (/target/debug/build/artexpot-shield/4906b0891eb8111e/out/mbt_waf_block_sink-4906b0891eb8111e)
 
 running 2 tests
 test fixture_pins_match_committed_spec_and_config ... ok
 test waf_block_sink_mbt_path_conformance ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.69s
 
 === MUTANT OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.46s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.42s
      Running tests/mbt_waf_block_sink.rs (/target/debug/build/artexpot-shield/4906b0891eb8111e/out/mbt_waf_block_sink-4906b0891eb8111e)
 
 running 2 tests
@@ -51,6 +51,6 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 failures:
     waf_block_sink_mbt_path_conformance
 
-test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.84s
 
 error: test failed, to rerun pass `-p artexpot-shield --test mbt_waf_block_sink`
