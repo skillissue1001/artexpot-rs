@@ -6,7 +6,7 @@ UNMUTATED_RC: 0
 UNMUTATED_VERDICT: PASS
 MUTANT_RC: 101
 MUTANT_VERDICT: FAIL
-ELAPSED_SECS: 7.38
+ELAPSED_SECS: 6.19
 
 === FIND ===
         if self.waf_healthy && self.api_writes < self.max_api_writes {
@@ -18,19 +18,19 @@ ELAPSED_SECS: 7.38
 
 === UNMUTATED OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.69s
-     Running tests/mbt_waf_block_sink.rs (/target/debug/build/artexpot-shield/6d0cb75ead130380/out/mbt_waf_block_sink-6d0cb75ead130380)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.60s
+     Running tests/mbt_waf_block_sink.rs (/target/debug/build/artexpot-shield/4906b0891eb8111e/out/mbt_waf_block_sink-4906b0891eb8111e)
 
 running 2 tests
 test fixture_pins_match_committed_spec_and_config ... ok
 test waf_block_sink_mbt_path_conformance ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.51s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.08s
 
 === MUTANT OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.90s
-     Running tests/mbt_waf_block_sink.rs (/target/debug/build/artexpot-shield/6d0cb75ead130380/out/mbt_waf_block_sink-6d0cb75ead130380)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.46s
+     Running tests/mbt_waf_block_sink.rs (/target/debug/build/artexpot-shield/4906b0891eb8111e/out/mbt_waf_block_sink-4906b0891eb8111e)
 
 running 2 tests
 test fixture_pins_match_committed_spec_and_config ... ok
@@ -43,7 +43,7 @@ WafBlockSink MBT summary: paths=41, steps=133, refused_checks=661, arrows=53/53,
   category refused:WafRecover (count=1): sample=path 36 step 1 (PauseShield) refused 'WafRecover': mutated state before=WafModelState { now: 0, waf_healthy: true, paused: true, local_blocks: {"s1": 0, "s2": 0}, remote_blocks: {"s1": 1, "s2": 0}, pending_deletes: {"s1"}, api_writes: 1, fail_closed_occurred: false, unmanaged_mutated: false } after=WafModelState { now: 0, waf_healthy: true, paused: true, local_blocks: {"s1": 0, "s2": 0}, remote_blocks: {"s1": 0, "s2": 0}, pending_deletes: {}, api_writes: 2, fail_closed_occurred: false, unmanaged_mutated: false }
   category step:PauseShield (count=1): sample=path 36 step 1 (PauseShield): expected=WafModelState { now: 0, waf_healthy: true, paused: true, local_blocks: {"s1": 0, "s2": 0}, remote_blocks: {"s1": 0, "s2": 0}, pending_deletes: {}, api_writes: 2, fail_closed_occurred: false, unmanaged_mutated: false } got=WafModelState { now: 0, waf_healthy: true, paused: true, local_blocks: {"s1": 0, "s2": 0}, remote_blocks: {"s1": 1, "s2": 0}, pending_deletes: {"s1"}, api_writes: 1, fail_closed_occurred: false, unmanaged_mutated: false }
 
-thread 'waf_block_sink_mbt_path_conformance' (684) panicked at crates/artexpot-shield/tests/mbt_waf_block_sink.rs:501:5:
+thread 'waf_block_sink_mbt_path_conformance' (683) panicked at crates/artexpot-shield/tests/mbt_waf_block_sink.rs:501:5:
 WafBlockSink MBT found 2 divergence(s); first: path 36 step 1 (PauseShield): expected=WafModelState { now: 0, waf_healthy: true, paused: true, local_blocks: {"s1": 0, "s2": 0}, remote_blocks: {"s1": 0, "s2": 0}, pending_deletes: {}, api_writes: 2, fail_closed_occurred: false, unmanaged_mutated: false } got=WafModelState { now: 0, waf_healthy: true, paused: true, local_blocks: {"s1": 0, "s2": 0}, remote_blocks: {"s1": 1, "s2": 0}, pending_deletes: {"s1"}, api_writes: 1, fail_closed_occurred: false, unmanaged_mutated: false }
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
@@ -51,6 +51,6 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 failures:
     waf_block_sink_mbt_path_conformance
 
-test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.56s
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.66s
 
 error: test failed, to rerun pass `-p artexpot-shield --test mbt_waf_block_sink`

@@ -16,7 +16,7 @@
       "covers": [
         {
           "path": "crates/artexpot-shield/src/sink.rs",
-          "sha256": "b3629e82d4c2ec69f425caa4885b94827a71695bcd64749f0d5848c12cd2f710",
+          "sha256": "ac4b2cb5f3b8e524dac5a778aed39c53f8b3fee8cc1321efe9c1e7ed1016b054",
           "symbol": "BlockCoordinator::pause_shield"
         },
         {
@@ -25,7 +25,7 @@
           "symbol": "ShieldConfig::validate"
         }
       ],
-      "syncCommit": "9150cc2b3e2c88659b5567da7dd086f64639efaa",
+      "syncCommit": "44e81825d86ed262f4c893250bd85a2788a990da",
       "statechart": ".agents/skills/formal-shield/waf/handoff.json",
       "breaks": [
         {
@@ -35,7 +35,7 @@
           "removes": "the write slot kept for pause",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/MBT-WAF-pause-needs-spare-write.log",
-            "sha256": "636b5103f40a320fb51588a690a7762f8c9656ad8b71b2f1077c53ba520c3c15"
+            "sha256": "f813625291a992ffd3ac446b562631bcbcb29703fdeaf1760f99601c012bb561"
           }
         },
         {
@@ -45,7 +45,7 @@
           "removes": "the idempotent re-block of an active block",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/WAF-reblock-writes-again.log",
-            "sha256": "a64594d5974554bded51a63c5a5416d5f313137e59ab4df8a07da1d8c36ab9f8"
+            "sha256": "f51a0402070878e2cd48bce5406449ff4aabafa2790a0f87555a5178ee3ff132"
           }
         },
         {
@@ -55,7 +55,7 @@
           "removes": "the pause path that deletes journaled remote blocks",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/PauseClearsAllBlocks.log",
-            "sha256": "ac3ecab654e63f4d7fe6abb2b2f3fc8c4af70c3ba0cd1ac4d620a3a0d5eda10a"
+            "sha256": "907769d48fbb9c815e6e1d04a1016151b5e98ef45c0320bad2900b042f2e5c7d"
           }
         },
         {
@@ -65,17 +65,17 @@
           "removes": "the per-window WAF write budget",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/BoundedWafApiWrites.log",
-            "sha256": "6b68cbd7b4b80702d243640b086d6b2a7845d97bbd5653906e0db76021596482"
+            "sha256": "a74a3eec51fede79a75e451ddc653d7a6249a0f041a734663598a29ef48cbedd"
           }
         },
         {
           "file": "crates/artexpot-shield/src/sink.rs",
-          "find": "                    } else {\n                        g.waf_healthy = false;\n                        g.pending_deletes.insert(source.to_string());\n                        false\n                    }\n",
-          "replace": "                    } else {\n                        g.waf_healthy = false;\n                        false\n                    }\n",
+          "find": "                        } else {\n                            g.waf_healthy = false;\n                            g.pending_deletes.insert(source.to_string());\n                            g.record_settle(source, finish_now);\n                            false\n                        }\n",
+          "replace": "                        } else {\n                            g.waf_healthy = false;\n                            false\n                        }\n",
           "removes": "clearing the outage once pending deletes are empty",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/FailOpenOnAdapterOrWafFailure.log",
-            "sha256": "b824681592bb55f1e502f3d13931e067162325283361db1205e752bf1a51d937"
+            "sha256": "b2df64df1c470fb9081e05cb7966af9c056367eade0150f2e7f6b8a605786af9"
           }
         },
         {
@@ -85,7 +85,7 @@
           "removes": "reloading persisted remote blocks with their expiry",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/WafBlockBoundedTTL.log",
-            "sha256": "cf09445af8f03f4a1465989a7fb823a958e1fe30a3795b37cb8d487e053f3dad"
+            "sha256": "ffee7898155ba1a539cbd8ac0046054c0aaa89459421d2ad129580e1af44f4df"
           }
         }
       ]
@@ -121,11 +121,11 @@
         },
         {
           "path": "crates/artexpot-shield/src/sink.rs",
-          "sha256": "b3629e82d4c2ec69f425caa4885b94827a71695bcd64749f0d5848c12cd2f710",
+          "sha256": "ac4b2cb5f3b8e524dac5a778aed39c53f8b3fee8cc1321efe9c1e7ed1016b054",
           "symbol": "BlockCoordinator::check_source_fail_open"
         }
       ],
-      "syncCommit": "9150cc2b3e2c88659b5567da7dd086f64639efaa",
+      "syncCommit": "44e81825d86ed262f4c893250bd85a2788a990da",
       "statechart": ".agents/skills/formal-shield/trust/handoff.json",
       "breaks": [
         {
@@ -135,7 +135,7 @@
           "removes": "the S3 bridge nonce replay check",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/MBT-TRUST-bridge-nonce-replay.log",
-            "sha256": "8891e1331f3f449680164b3e78e06154c55937e70f7716de489ee4d0a8df24e0"
+            "sha256": "e88c494e86d11e9f2c1df8dffe8006e506d53b3a2ebd7bb6dd8556eb14e620a7"
           }
         },
         {
@@ -145,7 +145,7 @@
           "removes": "the observe-mode guard on decoy follow-through",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/MBT-TRUST-observe-decoy-blocks.log",
-            "sha256": "fb44a4543d5109c435413fcd6f4b46161688bf58a94430871e5bdabb182e4078"
+            "sha256": "0909e6c17de5c7c67bfd1fa465159deb02541ff0cca9be92b5e1968c65a7ea79"
           }
         },
         {
@@ -155,7 +155,7 @@
           "removes": "the separate beacon nonce pool",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/EdgeNonceAcceptedAtMostOnce.log",
-            "sha256": "de38052841ed21b29c3f8be45d0667465550ac9a6ed77e583eec5f3f22e6323c"
+            "sha256": "16a287da0d88a35cbe03da23067b1b4b682c6d1fb08ec10957ca3ffad3ba8724"
           }
         },
         {
@@ -165,7 +165,7 @@
           "removes": "the bridge nonce and cred_src binding on the internal endpoint",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/INV-SHIELD-04.log",
-            "sha256": "9ac700cbb37de281cfc5a38fc83acc3f558f99bd006495597e5bf626bcc7c78f"
+            "sha256": "2b8692adcd1e2bd9b69663c2292934eb19e29417bacb7daba4f6ffc19b98097c"
           }
         },
         {
@@ -175,7 +175,7 @@
           "removes": "the observe-mode allow in check_source_fail_open",
           "artifact": {
             "path": ".agents/skills/formal-shield/breaks/ObserveNeverActs.log",
-            "sha256": "e3f1b4b032ef3d7c6828f6206acc567cb143a47cecdb48ff4da8902c4e416cc1"
+            "sha256": "7cae0615eb747afe2e597e9edb690422e3144f8acd220cf9a5328f99abd02b36"
           }
         }
       ]

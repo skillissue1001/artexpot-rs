@@ -6,7 +6,7 @@ UNMUTATED_RC: 0
 UNMUTATED_VERDICT: PASS
 MUTANT_RC: 101
 MUTANT_VERDICT: FAIL
-ELAPSED_SECS: 38.88
+ELAPSED_SECS: 11.01
 
 === FIND ===
         Ok(self.bridge_nonces.record(nonce, expiry, now)?)
@@ -21,19 +21,19 @@ ELAPSED_SECS: 38.88
 
 === UNMUTATED OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.91s
-     Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/92fbaaba68724e88/out/mbt_shield_trust-92fbaaba68724e88)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.27s
+     Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/a058295c1fd05cff/out/mbt_shield_trust-a058295c1fd05cff)
 
 running 2 tests
 test fixture_pins_match_committed_spec_and_config ... ok
 test shield_trust_and_nonce_mbt_path_conformance ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.24s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.55s
 
 === MUTANT OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.82s
-     Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/92fbaaba68724e88/out/mbt_shield_trust-92fbaaba68724e88)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.34s
+     Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/a058295c1fd05cff/out/mbt_shield_trust-a058295c1fd05cff)
 
 running 2 tests
 test fixture_pins_match_committed_spec_and_config ... ok
@@ -54,6 +54,6 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 failures:
     shield_trust_and_nonce_mbt_path_conformance
 
-test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.18s
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 4.36s
 
 error: test failed, to rerun pass `-p artexpot-shield --test mbt_shield_trust`
