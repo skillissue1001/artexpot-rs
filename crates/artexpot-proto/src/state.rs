@@ -543,16 +543,25 @@ pub struct ReplayLog {
     existed_on_load: bool,
     inner: Mutex<ReplayInner>,
 }
+struct ReplaySlot {
+    key: Arc<str>,
+    exp: i64,
+    seq: u64,
+}
 #[derive(Default)]
 struct ReplayIndex {
-    entries: HashMap<Box<str>, (i64, u64)>,
-    expiry_heap: BinaryHeap<Reverse<(i64, u64, Box<str>)>>,
-    evict_order: VecDeque<(u64, Box<str>)>,
+    entries: HashMap<Arc<str>, usize>,
+    slots: Vec<Option<ReplaySlot>>,
+    free: Vec<usize>,
+    expiry_heap: BinaryHeap<Reverse<(i64, u64, usize)>>,
+    evict_order: VecDeque<(u64, usize)>,
     next_seq: u64,
 }
 impl ReplayIndex {
     fn clear(&mut self) {
         self.entries.clear();
+        self.slots.clear();
+        self.free.clear();
         self.expiry_heap.clear();
         self.evict_order.clear();
         self.next_seq = 0;
@@ -561,10 +570,27 @@ impl ReplayIndex {
         self.entries.len()
     }
     fn is_live(&self, key: &str, now: i64) -> bool {
-        self.entries.get(key).is_some_and(|&(exp, _)| exp >= now)
+        self.entries
+            .get(key)
+            .and_then(|&idx| self.slots[idx].as_ref())
+            .is_some_and(|s| s.exp >= now)
     }
     fn active_count(&self, now: i64) -> usize {
-        self.entries.values().filter(|&&(e, _)| e >= now).count()
+        self.slots.iter().flatten().filter(|s| s.exp >= now).count()
+    }
+    fn slot_matches(&self, idx: usize, seq: u64) -> bool {
+        self.slots
+            .get(idx)
+            .and_then(Option::as_ref)
+            .is_some_and(|s| s.seq == seq)
+    }
+    fn remove_if_seq(&mut self, idx: usize, seq: u64) {
+        if self.slot_matches(idx, seq)
+            && let Some(slot) = self.slots[idx].take()
+        {
+            self.entries.remove(&slot.key);
+            self.free.push(idx);
+        }
     }
     fn prune_expired(&mut self, now: i64) {
         while self
@@ -572,18 +598,24 @@ impl ReplayIndex {
             .peek()
             .is_some_and(|Reverse((e, _, _))| *e < now)
         {
-            if let Some(Reverse((e, s, k))) = self.expiry_heap.pop()
-                && self.entries.get(&k) == Some(&(e, s))
-            {
-                self.entries.remove(&k);
+            if let Some(Reverse((_, s, idx))) = self.expiry_heap.pop() {
+                self.remove_if_seq(idx, s);
             }
         }
         while self
             .evict_order
             .front()
-            .is_some_and(|(s, k)| !self.entries.get(k).is_some_and(|&(_, cur_s)| cur_s == *s))
+            .is_some_and(|&(s, idx)| !self.slot_matches(idx, s))
         {
             self.evict_order.pop_front();
+        }
+        if self.evict_order.len() > self.entries.len().max(16).saturating_mul(2) {
+            self.evict_order.retain(|&(s, idx)| {
+                self.slots
+                    .get(idx)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|slot| slot.seq == s)
+            });
         }
     }
     fn insert(&mut self, key: &str, exp: i64, now: i64, max_entries: usize) {
@@ -592,36 +624,68 @@ impl ReplayIndex {
         }
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
-        let k: Box<str> = key.into();
-        self.entries.insert(k.clone(), (exp, seq));
-        self.expiry_heap.push(Reverse((exp, seq, k.clone())));
-        self.evict_order.push_back((seq, k));
+        let idx = if let Some(&existing) = self.entries.get(key) {
+            if let Some(slot) = self.slots[existing].as_mut() {
+                slot.exp = exp;
+                slot.seq = seq;
+            }
+            existing
+        } else {
+            let k: Arc<str> = Arc::from(key);
+            let slot = ReplaySlot {
+                key: Arc::clone(&k),
+                exp,
+                seq,
+            };
+            let idx = if let Some(free_idx) = self.free.pop() {
+                self.slots[free_idx] = Some(slot);
+                free_idx
+            } else {
+                let idx = self.slots.len();
+                self.slots.push(Some(slot));
+                idx
+            };
+            self.entries.insert(k, idx);
+            idx
+        };
+        self.expiry_heap.push(Reverse((exp, seq, idx)));
+        self.evict_order.push_back((seq, idx));
+        if self.entries.len() > max_entries {
+            self.prune_expired(now);
+        }
         while self.entries.len() > max_entries {
-            let Some((s, k)) = self.evict_order.pop_front() else {
+            let Some((s, evict_idx)) = self.evict_order.pop_front() else {
                 break;
             };
-            if self.entries.get(&k).is_some_and(|&(_, cur_s)| cur_s == s) {
-                self.entries.remove(&k);
-            }
+            self.remove_if_seq(evict_idx, s);
+        }
+        if self.expiry_heap.len() > self.entries.len().max(16).saturating_mul(2) {
+            self.expiry_heap.retain(|Reverse((_, s, i))| {
+                self.slots
+                    .get(*i)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|slot| slot.seq == *s)
+            });
         }
     }
-    fn retain_and_rebuild(&mut self, now: i64) -> Vec<(i64, Box<str>)> {
-        self.entries.retain(|_, (exp, _)| *exp >= now);
+    fn retain_and_rebuild(&mut self, now: i64) {
+        let mut live: Vec<ReplaySlot> = self
+            .slots
+            .drain(..)
+            .flatten()
+            .filter(|s| s.exp >= now)
+            .collect();
+        live.sort_unstable_by_key(|s| s.seq);
+        self.entries.clear();
+        self.free.clear();
         self.expiry_heap.clear();
         self.evict_order.clear();
-        let mut live: Vec<(u64, i64, Box<str>)> = self
-            .entries
-            .iter()
-            .map(|(k, &(exp, seq))| (seq, exp, k.clone()))
-            .collect();
-        live.sort_unstable_by_key(|&(seq, _, _)| seq);
-        let mut out = Vec::with_capacity(live.len());
-        for (seq, exp, k) in live {
-            self.expiry_heap.push(Reverse((exp, seq, k.clone())));
-            self.evict_order.push_back((seq, k.clone()));
-            out.push((exp, k));
+        for (idx, slot) in live.into_iter().enumerate() {
+            self.entries.insert(Arc::clone(&slot.key), idx);
+            self.expiry_heap.push(Reverse((slot.exp, slot.seq, idx)));
+            self.evict_order.push_back((slot.seq, idx));
+            self.slots.push(Some(slot));
         }
-        out
     }
 }
 #[derive(Default)]
@@ -641,10 +705,13 @@ fn parse_replay_line(line: &str) -> Option<(&str, i64)> {
 }
 impl ReplayInner {
     fn compact_file(&mut self, path: &Path, now: i64, offset: i64) -> io::Result<usize> {
-        let live = self.index.retain_and_rebuild(now);
-        let mut buf = String::with_capacity(live.len() * 48);
-        for (exp, k) in &live {
-            buf.push_str(&format!("{k} {}\n", exp.saturating_sub(offset)));
+        self.index.retain_and_rebuild(now);
+        let mut buf = String::with_capacity(self.index.len() * 48);
+        for slot in self.index.slots.iter().flatten() {
+            let _ = fmt::Write::write_fmt(
+                &mut buf,
+                format_args!("{} {}\n", slot.key, slot.exp.saturating_sub(offset)),
+            );
         }
         write_bytes_atomic(path, buf.as_bytes(), 0o600)?;
         (self.append_file, self.disk_lines) = (None, self.index.len());

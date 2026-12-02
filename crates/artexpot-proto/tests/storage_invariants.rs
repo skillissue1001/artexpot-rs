@@ -457,3 +457,23 @@ fn replay_log_full_evicts_oldest_inserted_not_sooner_expiry() {
         "legit inserted after far1..far3 must survive eviction of far1/far2"
     );
 }
+
+#[test]
+fn replay_log_reload_prunes_expired_before_evicting_live_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p = tmp.path().join("r.log");
+    let a = ReplayLog::open(&p, 4, 1_000_000, 0, 1000).unwrap();
+    let b = ReplayLog::open(&p, 4, 1_000_000, 0, 1000).unwrap();
+    assert!(a.record("victim", 1900, 1000).unwrap());
+    assert!(a.record("s1", 1001, 1000).unwrap());
+    assert!(a.record("s2", 1001, 1000).unwrap());
+    for k in ["n1", "n2", "n3"] {
+        assert!(b.record(k, 1900, 1002).unwrap());
+    }
+    let via_b = b.record("victim", 1900, 1002).unwrap();
+    let via_a = a.record("victim", 1900, 1002).unwrap();
+    assert!(
+        !via_a && !via_b,
+        "live entry 'victim' evicted during incremental reload while expired entries remained: via_b={via_b}, via_a={via_a}"
+    );
+}
