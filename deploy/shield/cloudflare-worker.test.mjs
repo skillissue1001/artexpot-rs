@@ -7,6 +7,7 @@ import {
   computeEdgeSignature,
   generateNonce,
   handleRequest,
+  loadConfig,
 } from "./cloudflare-worker.mjs";
 
 test("real routes, well-known, robots.txt, writes, and Cloudflare verified bots bypass Shield", () => {
@@ -357,4 +358,171 @@ test("precheckBlock signs /internal/shield/check and fails open on 401 while dec
   assert.equal(decoyResp.status, 404);
   assert.equal(decoyResp.headers.get("x-robots-tag"), "noindex, nofollow");
   assert.equal(decoyResp.headers.get("x-shield-decision"), "degrade-404");
+});
+
+test("canonicalizePath matches Rust classifier parity on encoded traversal and control chars", () => {
+  assert.equal(canonicalizePath("/%2eenv"), null);
+  assert.equal(canonicalizePath("/%2Eenv"), null);
+  assert.equal(canonicalizePath("/%2f.."), null);
+  assert.equal(canonicalizePath("/%2F.env"), null);
+  assert.equal(canonicalizePath("/%5c"), null);
+  assert.equal(canonicalizePath("/%5C.env"), null);
+  assert.equal(canonicalizePath("/%0a"), null);
+  assert.equal(canonicalizePath("/%0D"), null);
+  assert.equal(canonicalizePath("/%7f"), null);
+  assert.equal(canonicalizePath("/foo\x01bar"), null);
+  assert.equal(canonicalizePath("/foo\x7fbar"), null);
+  assert.equal(canonicalizePath("/foo\\bar"), null);
+  assert.equal(canonicalizePath("/a/./.env"), null);
+  assert.equal(canonicalizePath("/hello%20world"), "/hello world");
+});
+
+test("loadConfig strips real routes from probePaths and rejects unsafe sensor/journey/beacon overrides", () => {
+  const cfg = loadConfig({
+    SHIELD_ROUTES_JSON: JSON.stringify({
+      probeMode: "exact",
+      probePaths: [
+        "/",
+        "/.well-known",
+        "/.well-known/acme-challenge/x",
+        "/robots.txt",
+        "/%2eenv",
+        "/.env",
+      ],
+      sensorPath: "/.well-known/acme-challenge/x",
+      sensorMapPath: "/robots.txt",
+      beaconPath: "/internal/shield/check",
+      journeyPrefix: "/",
+    }),
+  });
+  assert.deepEqual(cfg.probePaths, ["/.env"]);
+  assert.equal(cfg.probePathSet.has("/.env"), true);
+  assert.equal(cfg.probePathSet.has("/"), false);
+  assert.equal(cfg.probePathSet.has("/robots.txt"), false);
+  assert.equal(cfg.sensorPath, DEFAULT_CONFIG.sensorPath);
+  assert.equal(cfg.sensorMapPath, DEFAULT_CONFIG.sensorMapPath);
+  assert.equal(cfg.beaconPath, DEFAULT_CONFIG.beaconPath);
+  assert.equal(cfg.journeyPrefix, DEFAULT_CONFIG.journeyPrefix);
+
+  const cfgRootSensor = loadConfig({
+    SHIELD_ROUTES_JSON: JSON.stringify({
+      sensorPath: "/",
+      journeyPrefix: "/internal/shield/",
+    }),
+  });
+  assert.equal(cfgRootSensor.sensorPath, DEFAULT_CONFIG.sensorPath);
+  assert.equal(cfgRootSensor.journeyPrefix, DEFAULT_CONFIG.journeyPrefix);
+});
+
+test("oversized beacon body stream is bounded to 4096 bytes and cancels remaining stream", async () => {
+  let chunksPulled = 0;
+  let streamCanceled = false;
+  const chunkBytes = new Uint8Array(1024).fill(0x61); // 'a'
+  const stream = new ReadableStream({
+    pull(controller) {
+      chunksPulled += 1;
+      if (chunksPulled > 64) {
+        controller.close();
+        return;
+      }
+      controller.enqueue(chunkBytes);
+    },
+    cancel() {
+      streamCanceled = true;
+    },
+  });
+
+  let forwardedBody = null;
+  const mockFetch = async (url, init) => {
+    forwardedBody = init.body;
+    return new Response(null, { status: 204 });
+  };
+
+  const req = new Request("https://site.example/__shield/beacon", {
+    method: "POST",
+    body: stream,
+    duplex: "half",
+    headers: { "cf-connecting-ip": "203.0.113.55" },
+  });
+
+  const resp = await handleRequest(
+    req,
+    { SHIELD_ORIGIN: "https://shield.internal" },
+    mockFetch
+  );
+  assert.equal(resp.status, 204);
+  assert.equal(typeof forwardedBody, "string");
+  assert.equal(Buffer.byteLength(forwardedBody, "utf8"), 4096);
+  assert.equal(streamCanceled, true);
+  assert.ok(chunksPulled <= 5, `expected bounded pulls <= 5, got ${chunksPulled}`);
+});
+
+test("config-drift pass-real on Worker-listed decoy degrades to 404 without calling origin", async () => {
+  let originCalls = 0;
+  const driftFetch = async (input) => {
+    const url = typeof input === "string" ? input : input.url;
+    if (url.startsWith("https://shield.internal")) {
+      return new Response(JSON.stringify({ decision: "pass-real" }), {
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-shield-decision": "pass-real",
+        },
+      });
+    }
+    originCalls += 1;
+    return new Response("origin-secret-leak", { status: 200 });
+  };
+
+  const resp = await handleRequest(
+    new Request("https://site.example/.env", {
+      method: "GET",
+      headers: { "cf-connecting-ip": "203.0.113.77" },
+    }),
+    { SHIELD_ORIGIN: "https://shield.internal" },
+    driftFetch
+  );
+  assert.equal(resp.status, 404);
+  assert.equal(resp.headers.get("x-robots-tag"), "noindex, nofollow");
+  assert.equal(resp.headers.get("x-shield-decision"), "degrade-404");
+  assert.equal(originCalls, 0);
+});
+
+test("module-scope config and CryptoKey caches produce identical valid HMAC across repeated calls", async () => {
+  const env = {
+    SHIELD_ORIGIN: "https://shield.internal",
+    SHIELD_EDGE_SECRET: "fake-edge-cache-secret",
+    SHIELD_ROUTES_JSON: JSON.stringify({
+      probeMode: "exact",
+      probePaths: ["/.env", "/backup.sql"],
+    }),
+  };
+  const cfg1 = loadConfig(env);
+  const cfg2 = loadConfig(env);
+  assert.strictEqual(cfg1, cfg2);
+  assert.equal(cfg1.probePathSet.has("/.env"), true);
+
+  const sig1 = await computeEdgeSignature(
+    "fake-edge-cache-secret",
+    "1764547200",
+    "deadbeef01020304",
+    "GET",
+    "/.env",
+    "203.0.113.42",
+    false
+  );
+  const sig2 = await computeEdgeSignature(
+    "fake-edge-cache-secret",
+    "1764547200",
+    "deadbeef01020304",
+    "GET",
+    "/.env",
+    "203.0.113.42",
+    false
+  );
+  assert.equal(
+    sig1,
+    "sha256=bf3ffbf10b48377509d4ff03af1b9be1ac86ea625f372f578e3db1a3c01b4cad"
+  );
+  assert.equal(sig1, sig2);
 });
