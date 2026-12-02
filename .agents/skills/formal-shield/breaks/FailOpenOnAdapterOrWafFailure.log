@@ -6,30 +6,32 @@ UNMUTATED_RC: 0
 UNMUTATED_VERDICT: PASS
 MUTANT_RC: 101
 MUTANT_VERDICT: FAIL
-ELAPSED_SECS: 6.38
+ELAPSED_SECS: 6.45
 
 === FIND ===
-                    g.waf_healthy = false;
-                    if self.remote.is_some() {
+                    } else {
+                        g.waf_healthy = false;
                         g.pending_deletes.insert(source.to_string());
+                        false
                     }
-                    false
 
 
 === REPLACE ===
-                    g.waf_healthy = false;
-                    false
+                    } else {
+                        g.waf_healthy = false;
+                        false
+                    }
 
 
 === UNMUTATED OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.92s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.62s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/895abeda32ef8b34/out/artexpot_shield-895abeda32ef8b34)
 
 running 1 test
 test sink::tests::failed_upsert_journals_delete_and_recovers_on_next_successful_delete ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.01s
 
      Running unittests src/main.rs (/target/debug/build/artexpot-shield/ec2385eb57f62e10/out/artexpot_shield-ec2385eb57f62e10)
 
@@ -53,7 +55,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; fini
 
 running 0 tests
 
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 14 filtered out; finished in 0.00s
 
    Doc-tests artexpot_shield
 
@@ -63,7 +65,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 === MUTANT OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.46s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.23s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/895abeda32ef8b34/out/artexpot_shield-895abeda32ef8b34)
 
 running 1 test
@@ -73,7 +75,7 @@ failures:
 
 ---- sink::tests::failed_upsert_journals_delete_and_recovers_on_next_successful_delete stdout ----
 
-thread 'sink::tests::failed_upsert_journals_delete_and_recovers_on_next_successful_delete' (1398) panicked at crates/artexpot-shield/src/sink.rs:1522:9:
+thread 'sink::tests::failed_upsert_journals_delete_and_recovers_on_next_successful_delete' (1400) panicked at crates/artexpot-shield/src/sink.rs:1524:9:
 assertion `left == right` failed
   left: []
  right: ["203.0.113.66"]
@@ -83,6 +85,6 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 failures:
     sink::tests::failed_upsert_journals_delete_and_recovers_on_next_successful_delete
 
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.01s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.01s
 
 error: test failed, to rerun pass `-p artexpot-shield --lib`

@@ -1,5 +1,5 @@
 {
-  "codeSha": "70fa932a23ce7ea249ebdd418b48473f0934b1f9",
+  "codeSha": "9150cc2b3e2c88659b5567da7dd086f64639efaa",
   "artifacts": {
     "spec": {
       "path": "specs/ShieldTrustAndNonce.tla",

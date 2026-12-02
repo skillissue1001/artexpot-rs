@@ -1,12 +1,12 @@
 INVARIANT: WAF-reblock-writes-again
 FILE: crates/artexpot-shield/src/sink.rs
-TEST: cargo test -p artexpot-shield --lib -- --exact sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active
+TEST: cargo test -p artexpot-shield --lib -- --exact sink::tests::reblock_of_active_source_keeps_first_expiry_on_local_path
 FIND_MATCHES: 1
 UNMUTATED_RC: 0
 UNMUTATED_VERDICT: PASS
 MUTANT_RC: 101
 MUTANT_VERDICT: FAIL
-ELAPSED_SECS: 5.36
+ELAPSED_SECS: 10.56
 
 === FIND ===
             if let Some(existing) = self.local.active_expiry(source, now) {
@@ -20,36 +20,36 @@ ELAPSED_SECS: 5.36
 
 === UNMUTATED OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.94s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.16s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/895abeda32ef8b34/out/artexpot_shield-895abeda32ef8b34)
 
 running 1 test
-test sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active ... ok
+test sink::tests::reblock_of_active_source_keeps_first_expiry_on_local_path ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.03s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.08s
 
 === MUTANT OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.99s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.97s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/895abeda32ef8b34/out/artexpot_shield-895abeda32ef8b34)
 
 running 1 test
-test sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active ... FAILED
+test sink::tests::reblock_of_active_source_keeps_first_expiry_on_local_path ... FAILED
 
 failures:
 
----- sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active stdout ----
+---- sink::tests::reblock_of_active_source_keeps_first_expiry_on_local_path stdout ----
 
-thread 'sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active' (298) panicked at crates/artexpot-shield/src/sink.rs:1663:9:
+thread 'sink::tests::reblock_of_active_source_keeps_first_expiry_on_local_path' (298) panicked at crates/artexpot-shield/src/sink.rs:1719:9:
 assertion `left == right` failed
-  left: 1796202844
- right: 1796202784
+  left: 1796205739
+ right: 1796205498
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
-    sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active
+    sink::tests::reblock_of_active_source_keeps_first_expiry_on_local_path
 
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.03s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 46 filtered out; finished in 0.07s
 
 error: test failed, to rerun pass `-p artexpot-shield --lib`
