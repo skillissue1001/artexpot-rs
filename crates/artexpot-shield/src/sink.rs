@@ -134,53 +134,47 @@ impl LocalBlockSink {
 
     fn mutate_blocks<R>(
         &self,
-        f: impl FnOnce(&mut PersistedBlocks, &mut HashMap<String, u64>) -> (bool, R),
+        f: impl FnOnce(&mut PersistedBlocks) -> (bool, R),
     ) -> Result<R, SinkError> {
         let _lock = FileLock::acquire(&self.lock_path())?;
         let path = self.blocks_path();
         let (mut disk, mut g) = (read_persisted_blocks(&path), self.lock());
-        let (dirty, res) = f(&mut disk, &mut g.blocks);
+        let (dirty, res) = f(&mut disk);
         if dirty {
             let data = serde_json::to_vec_pretty(&disk)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             write_bytes_atomic(&path, &data, 0o644)?;
-            g.stamp = file_stamp(&path);
         }
+        g.blocks = disk.blocks.into_iter().collect();
+        g.stamp = file_stamp(&path);
         Ok(res)
     }
 
     pub fn block_local(&self, source: &str, expires_at: u64) -> Result<(), SinkError> {
-        self.mutate_blocks(|d, m| {
+        self.mutate_blocks(|d| {
             d.blocks.insert(source.to_string(), expires_at);
             d.pending_deletes.remove(source);
-            m.insert(source.to_string(), expires_at);
             (true, ())
         })
     }
     pub fn unblock_local(&self, sources: &[String]) -> Result<usize, SinkError> {
-        self.mutate_blocks(|d, m| {
-            (
-                true,
-                sources
-                    .iter()
-                    .filter(|s| {
-                        m.remove(s.as_str());
-                        d.blocks.remove(s.as_str()).is_some()
-                    })
-                    .count(),
-            )
+        self.mutate_blocks(|d| {
+            let removed = sources
+                .iter()
+                .filter(|s| d.blocks.remove(s.as_str()).is_some())
+                .count();
+            (removed > 0, removed)
         })
     }
     pub fn clear_all_local(&self) -> Result<Vec<String>, SinkError> {
-        self.mutate_blocks(|d, m| {
+        self.mutate_blocks(|d| {
             let r: Vec<String> = d.blocks.keys().cloned().collect();
             d.blocks.clear();
-            m.clear();
             (true, r)
         })
     }
     pub fn expire_local(&self, now: u64) -> Result<Vec<String>, SinkError> {
-        self.mutate_blocks(|d, m| {
+        self.mutate_blocks(|d| {
             let mut expired = Vec::new();
             d.blocks.retain(|k, exp| {
                 if *exp <= now {
@@ -190,7 +184,6 @@ impl LocalBlockSink {
                     true
                 }
             });
-            m.retain(|_, exp| *exp > now);
             (!expired.is_empty(), expired)
         })
     }
@@ -199,7 +192,7 @@ impl LocalBlockSink {
         remote_blocks: &HashMap<String, u64>,
         pending_deletes: &BTreeSet<String>,
     ) -> Result<(), SinkError> {
-        self.mutate_blocks(|d, _| {
+        self.mutate_blocks(|d| {
             d.remote_blocks = remote_blocks.iter().map(|(k, v)| (k.clone(), *v)).collect();
             d.pending_deletes = pending_deletes.clone();
             (true, ())
@@ -590,6 +583,31 @@ impl CoordinatorState {
             false
         }
     }
+    fn deletes_leave_no_remote(&self, keys: &[String]) -> bool {
+        self.remote_blocks
+            .keys()
+            .all(|k| keys.iter().any(|d| d == k))
+    }
+    fn try_reserve_delete_write(&mut self, now: u64, keys: &[String], is_pause: bool) -> bool {
+        if is_pause || self.deletes_leave_no_remote(keys) {
+            self.try_reserve_pause_write(now)
+        } else {
+            self.try_reserve_write(now)
+        }
+    }
+    fn enter_pause(&mut self) -> (Vec<String>, bool) {
+        let was_paused = self.paused;
+        self.paused = true;
+        let mut keys: BTreeSet<String> = self.pending_deletes.clone();
+        let mut added = false;
+        for k in self.remote_blocks.keys() {
+            if self.pending_deletes.insert(k.clone()) {
+                added = true;
+            }
+            keys.insert(k.clone());
+        }
+        (keys.into_iter().collect(), !was_paused || added)
+    }
 }
 
 #[derive(Debug)]
@@ -652,6 +670,13 @@ impl BlockCoordinator {
     pub fn pending_deletes(&self) -> Vec<String> {
         self.lock().pending_deletes.iter().cloned().collect()
     }
+    pub fn remote_blocks_snapshot(&self) -> BTreeMap<String, u64> {
+        self.lock()
+            .remote_blocks
+            .iter()
+            .map(|(k, v)| (k.clone(), *v))
+            .collect()
+    }
     pub fn set_mode(&self, mode: ShieldMode) {
         self.lock().mode = mode;
     }
@@ -689,6 +714,23 @@ impl BlockCoordinator {
         };
         self.local.block_local(source, expires_at)?;
         if push_remote {
+            if self.remote.is_some() {
+                let aborted_by_pause = {
+                    let mut g = self.lock();
+                    if g.paused {
+                        true
+                    } else {
+                        g.remote_blocks.insert(source.to_string(), expires_at);
+                        g.pending_deletes.remove(source);
+                        false
+                    }
+                };
+                if aborted_by_pause {
+                    let _ = self.local.unblock_local(&[source.to_string()]);
+                    return Ok(0);
+                }
+                self.persist_state()?;
+            }
             let remote_ok = match &self.remote {
                 Some(r) => r.upsert_block(source, expires_at).await.is_ok(),
                 None => true,
@@ -696,16 +738,25 @@ impl BlockCoordinator {
             let paused_after = {
                 let mut g = self.lock();
                 if g.paused {
-                    if remote_ok && self.remote.is_some() {
+                    g.remote_blocks.remove(source);
+                    if self.remote.is_some() {
                         g.pending_deletes.insert(source.to_string());
+                        if !remote_ok {
+                            g.waf_healthy = false;
+                        }
                     }
                     true
                 } else if remote_ok {
-                    g.remote_blocks.insert(source.to_string(), expires_at);
-                    g.pending_deletes.remove(source);
+                    if self.remote.is_some() {
+                        g.remote_blocks.insert(source.to_string(), expires_at);
+                        g.pending_deletes.remove(source);
+                    }
                     false
                 } else {
                     g.waf_healthy = false;
+                    if self.remote.is_some() {
+                        g.pending_deletes.insert(source.to_string());
+                    }
                     false
                 }
             };
@@ -714,7 +765,9 @@ impl BlockCoordinator {
                 self.persist_state()?;
                 return Ok(0);
             }
-            self.persist_state()?;
+            if self.remote.is_some() {
+                self.persist_state()?;
+            }
         }
         if let Some(tr) = &self.trace {
             let g = self.lock();
@@ -757,17 +810,16 @@ impl BlockCoordinator {
     }
 
     pub fn set_paused_from_disk(&self, paused: bool) {
+        if paused && !self.local.active_blocks(now_secs()).is_empty() {
+            let _ = self.local.clear_all_local();
+        }
         let dirty = {
             let mut g = self.lock();
-            let changed = g.paused != paused;
-            g.paused = paused;
-            if paused && !g.remote_blocks.is_empty() {
-                for k in g.remote_blocks.drain().map(|(k, _)| k).collect::<Vec<_>>() {
-                    g.pending_deletes.insert(k);
-                }
-                true
+            if paused {
+                g.enter_pause().1
             } else {
-                changed && paused
+                g.paused = false;
+                false
             }
         };
         if dirty {
@@ -776,22 +828,52 @@ impl BlockCoordinator {
     }
 
     pub async fn recover_and_reconcile(&self) -> Result<usize, SinkError> {
-        let to_delete: Vec<String> = {
+        self.recover_and_reconcile_inner(false).await
+    }
+
+    pub async fn signal_waf_healthy_and_reconcile(&self) -> Result<usize, SinkError> {
+        self.recover_and_reconcile_inner(true).await
+    }
+
+    async fn recover_and_reconcile_inner(
+        &self,
+        explicit_healthy_signal: bool,
+    ) -> Result<usize, SinkError> {
+        let now = now_secs();
+        let (to_delete, was_healthy) = {
             let mut g = self.lock();
-            g.maybe_reset_window(now_secs());
+            g.maybe_reset_window(now);
+            let was_healthy = g.waf_healthy;
             let pending: Vec<String> = g.pending_deletes.iter().cloned().collect();
-            if !pending.is_empty() {
-                if g.api_writes + 1 >= g.max_api_writes {
+            if pending.is_empty() {
+                if !explicit_healthy_signal && self.remote.is_some() {
+                    return Ok(0);
+                }
+                (pending, was_healthy)
+            } else {
+                let can_spend_reserved =
+                    g.waf_healthy && (g.paused || g.deletes_leave_no_remote(&pending));
+                let allowed = if can_spend_reserved {
+                    g.api_writes < g.max_api_writes
+                } else {
+                    g.api_writes + 1 < g.max_api_writes
+                };
+                if !allowed {
                     return Ok(0);
                 }
                 g.api_writes += 1;
+                (pending, was_healthy)
             }
-            pending
         };
         if !to_delete.is_empty()
             && let Some(r) = &self.remote
             && r.delete_blocks(&to_delete).await.is_err()
         {
+            {
+                let mut g = self.lock();
+                g.waf_healthy = false;
+            }
+            self.persist_state()?;
             return Ok(0);
         }
         let api_writes = {
@@ -804,7 +886,7 @@ impl BlockCoordinator {
             g.api_writes
         };
         self.persist_state()?;
-        if let Some(tr) = &self.trace {
+        if !was_healthy && let Some(tr) = &self.trace {
             tr.record_action(
                 "WafRecover",
                 json!({ "wafHealthy": true, "pendingDeletes": [], "apiWrites": api_writes }),
@@ -855,7 +937,7 @@ impl BlockCoordinator {
 
     pub async fn reconcile_tick(&self, wall_now: u64) -> Result<usize, SinkError> {
         let _ = self.local.expire_local(wall_now)?;
-        let (expired_remote, can_write) = {
+        let (expired_count, to_delete, can_write, clear_all) = {
             let mut g = self.lock();
             g.logical_now = g.logical_now.saturating_add(1);
             g.maybe_reset_window(wall_now);
@@ -865,11 +947,20 @@ impl BlockCoordinator {
                 .filter(|(_, e)| **e <= wall_now)
                 .map(|(k, _)| k.clone())
                 .collect();
-            let can = !expired.is_empty() && g.try_reserve_write(wall_now);
-            (expired, can)
+            let mut batch: BTreeSet<String> = expired.iter().cloned().collect();
+            if g.waf_healthy {
+                for p in &g.pending_deletes {
+                    batch.insert(p.clone());
+                }
+            }
+            let to_delete: Vec<String> = batch.into_iter().collect();
+            let paused = g.paused;
+            let can =
+                !to_delete.is_empty() && g.try_reserve_delete_write(wall_now, &to_delete, paused);
+            (expired.len(), to_delete, can, paused)
         };
         let (pending_copy, next_now, api_writes) = self
-            .apply_remote_deletes(&expired_remote, can_write, false)
+            .apply_remote_deletes(&to_delete, can_write, clear_all)
             .await?;
         if let Some(tr) = &self.trace {
             let pending: Vec<&String> = pending_copy.iter().collect();
@@ -878,15 +969,14 @@ impl BlockCoordinator {
                 json!({ "now": next_now, "pendingDeletes": pending, "apiWrites": api_writes }),
             );
         }
-        Ok(expired_remote.len())
+        Ok(expired_count)
     }
 
     pub async fn pause_shield(&self) -> Result<usize, SinkError> {
         let _ = self.local.clear_all_local()?;
         let (keys, can_write) = {
             let mut g = self.lock();
-            g.paused = true;
-            let keys: Vec<String> = g.remote_blocks.keys().cloned().collect();
+            let (keys, _) = g.enter_pause();
             let can = !keys.is_empty() && g.try_reserve_pause_write(now_secs());
             (keys, can)
         };
@@ -1303,7 +1393,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recover_and_reconcile_clears_outage_when_pending_deletes_empty() {
+    async fn empty_queue_recovery_requires_explicit_healthy_signal() {
         let dir = tempdir().unwrap();
         let coord = BlockCoordinator::new(
             dir.path(),
@@ -1317,7 +1407,151 @@ mod tests {
         assert!(!coord.waf_healthy() && coord.pending_deletes().is_empty());
         assert!(!coord.check_source_fail_open("203.0.113.55"));
         assert_eq!(coord.recover_and_reconcile().await.unwrap(), 0);
+        assert!(!coord.waf_healthy() && !coord.check_source_fail_open("203.0.113.55"));
+        assert_eq!(coord.signal_waf_healthy_and_reconcile().await.unwrap(), 0);
         assert!(coord.waf_healthy() && coord.check_source_fail_open("203.0.113.55"));
+    }
+
+    #[tokio::test]
+    async fn failed_upsert_journals_delete_and_recovers_on_next_successful_delete() {
+        #[derive(Debug)]
+        struct ToggleSink {
+            fail: AtomicBool,
+            entries: Mutex<BTreeSet<String>>,
+        }
+        impl WafBlockSink for ToggleSink {
+            fn name(&self) -> &'static str {
+                "toggle"
+            }
+            fn upsert_block<'a>(
+                &'a self,
+                s: &'a str,
+                _e: u64,
+            ) -> SinkFuture<'a, Result<(), SinkError>> {
+                Box::pin(async move {
+                    self.entries.lock().unwrap().insert(s.to_owned());
+                    if self.fail.load(Ordering::SeqCst) {
+                        return Err(SinkError::RemoteUnavailable("transient outage".into()));
+                    }
+                    Ok(())
+                })
+            }
+            fn delete_blocks<'a>(
+                &'a self,
+                ss: &'a [String],
+            ) -> SinkFuture<'a, Result<(), SinkError>> {
+                Box::pin(async move {
+                    if self.fail.load(Ordering::SeqCst) {
+                        return Err(SinkError::RemoteUnavailable("transient outage".into()));
+                    }
+                    let mut m = self.entries.lock().unwrap();
+                    for s in ss {
+                        m.remove(s);
+                    }
+                    Ok(())
+                })
+            }
+        }
+
+        let dir = tempdir().unwrap();
+        let remote = Arc::new(ToggleSink {
+            fail: AtomicBool::new(true),
+            entries: Mutex::new(BTreeSet::new()),
+        });
+        let coord = BlockCoordinator::new(
+            dir.path(),
+            Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap()),
+            Some(Arc::clone(&remote) as Arc<dyn WafBlockSink>),
+            10,
+        );
+        let key = "203.0.113.66";
+
+        coord.block_source(key, 120).await.unwrap();
+        assert!(!coord.waf_healthy());
+        assert_eq!(coord.pending_deletes(), vec![key.to_string()]);
+        assert!(!coord.check_source_fail_open(key));
+
+        assert_eq!(coord.recover_and_reconcile().await.unwrap(), 0);
+        assert!(!coord.waf_healthy());
+        assert_eq!(coord.pending_deletes(), vec![key.to_string()]);
+
+        remote.fail.store(false, Ordering::SeqCst);
+        assert_eq!(coord.recover_and_reconcile().await.unwrap(), 1);
+        assert!(coord.waf_healthy());
+        assert!(coord.pending_deletes().is_empty());
+        assert!(!remote.entries.lock().unwrap().contains(key));
+        assert!(coord.check_source_fail_open(key));
+    }
+
+    #[tokio::test]
+    async fn single_block_short_ttl_expiry_spends_reserved_slot_and_preserves_multi_block_reserve()
+    {
+        #[derive(Debug, Default)]
+        struct SetSink(Mutex<BTreeSet<String>>);
+        impl WafBlockSink for SetSink {
+            fn name(&self) -> &'static str {
+                "set"
+            }
+            fn upsert_block<'a>(
+                &'a self,
+                s: &'a str,
+                _e: u64,
+            ) -> SinkFuture<'a, Result<(), SinkError>> {
+                Box::pin(async move {
+                    self.0.lock().unwrap().insert(s.to_owned());
+                    Ok(())
+                })
+            }
+            fn delete_blocks<'a>(
+                &'a self,
+                ss: &'a [String],
+            ) -> SinkFuture<'a, Result<(), SinkError>> {
+                Box::pin(async move {
+                    let mut m = self.0.lock().unwrap();
+                    for s in ss {
+                        m.remove(s);
+                    }
+                    Ok(())
+                })
+            }
+        }
+        // Budget 2, TTL 1 s, single block: expiry leaves 0 remote blocks so it may spend the pause slot.
+        let (dir, remote) = (tempdir().unwrap(), Arc::new(SetSink::default()));
+        let coord = BlockCoordinator::new(
+            dir.path(),
+            Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap()),
+            Some(Arc::clone(&remote) as Arc<dyn WafBlockSink>),
+            2,
+        );
+        let start = now_secs();
+        coord
+            .block_source_at("203.0.113.200", start + 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(coord.reconcile_tick(start + 10).await.unwrap(), 1);
+        assert!(remote.0.lock().unwrap().is_empty() && coord.pending_deletes().is_empty());
+        assert_eq!(coord.pause_shield().await.unwrap(), 0);
+
+        // Budget 3, two blocks: expiring one leaves another active, so the pause slot stays reserved.
+        let (dir2, remote2) = (tempdir().unwrap(), Arc::new(SetSink::default()));
+        let coord2 = BlockCoordinator::new(
+            dir2.path(),
+            Arc::new(LocalBlockSink::load(dir2.path(), 0).unwrap()),
+            Some(Arc::clone(&remote2) as Arc<dyn WafBlockSink>),
+            3,
+        );
+        coord2
+            .block_source_at("203.0.113.201", start + 1, 1)
+            .await
+            .unwrap();
+        coord2
+            .block_source_at("203.0.113.202", start + 120, 120)
+            .await
+            .unwrap();
+        assert_eq!(coord2.reconcile_tick(start + 10).await.unwrap(), 1);
+        assert_eq!(coord2.pending_deletes(), vec!["203.0.113.201".to_string()]);
+        assert_eq!(coord2.pause_shield().await.unwrap(), 2);
+        assert!(remote2.0.lock().unwrap().is_empty() && coord2.pending_deletes().is_empty());
     }
 
     #[tokio::test]
@@ -1364,6 +1598,21 @@ mod tests {
         assert_eq!(coord.pause_shield().await.unwrap(), 1);
         assert_eq!(remote.deletes.load(Ordering::SeqCst), 1);
         assert!(coord.pending_deletes().is_empty() && coord.waf_healthy());
+
+        // WAF-3 with spare budget: re-blocking an active source returns its expiry and writes nothing.
+        let (dir3, remote3) = (tempdir().unwrap(), Arc::new(CountSink::default()));
+        let coord3 = BlockCoordinator::new(
+            dir3.path(),
+            Arc::new(LocalBlockSink::load(dir3.path(), 0).unwrap()),
+            Some(Arc::clone(&remote3) as Arc<dyn WafBlockSink>),
+            4,
+        );
+        let first = coord3.block_source("203.0.113.13", 60).await.unwrap();
+        assert_eq!(
+            coord3.block_source("203.0.113.13", 120).await.unwrap(),
+            first
+        );
+        assert_eq!(remote3.upserts.load(Ordering::SeqCst), 1);
 
         // WAF-1: local-only block during outage must not enter pending_deletes on pause.
         let dir2 = tempdir().unwrap();

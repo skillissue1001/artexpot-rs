@@ -31,8 +31,12 @@ struct Args {
         default_value = "127.0.0.1:18070"
     )]
     listen: SocketAddr,
+    /// Optional dedicated internal/admin listener for `/internal/shield/status`,
+    /// `/internal/shield/s3-canary-hit`, and `/metrics` (e.g. `127.0.0.1:18071`).
+    /// When set, `--listen` exposes only `/internal/shield/check` and decoy/sensor/beacon routes.
     #[arg(long, env = "ARTEXPOT_SHIELD_INTERNAL_LISTEN")]
     internal_listen: Option<SocketAddr>,
+    /// Optional path to a `0o600` file containing the internal admin bearer token.
     #[arg(long, env = "ARTEXPOT_SHIELD_INTERNAL_TOKEN_FILE")]
     internal_token_file: Option<PathBuf>,
     #[arg(
@@ -115,6 +119,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         remote_sink,
         cfg.webhook_max_writes_per_min,
     ));
+    if pol.paused {
+        let _ = coord.pause_shield().await;
+    }
 
     let bg = Arc::clone(&coord);
     tokio::spawn(async move {
@@ -122,7 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         loop {
             interval.tick().await;
             let _ = bg.reconcile_tick(now_secs()).await;
-            if !bg.waf_healthy() || !bg.pending_deletes().is_empty() {
+            if !bg.waf_healthy() && !bg.pending_deletes().is_empty() {
                 let _ = bg.recover_and_reconcile().await;
             }
         }
@@ -167,4 +174,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         serve_app(l, router(engine)).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn daemon_help_describes_internal_listener_and_token_file() {
+        let help = Args::command().render_long_help().to_string();
+        assert!(
+            help.contains("Optional dedicated internal/admin listener"),
+            "missing --internal-listen description in help:\n{help}"
+        );
+        assert!(
+            help.contains(
+                "Optional path to a `0o600` file containing the internal admin bearer token"
+            ),
+            "missing --internal-token-file description in help:\n{help}"
+        );
+    }
 }

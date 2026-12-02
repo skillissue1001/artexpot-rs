@@ -285,9 +285,9 @@ impl WafSinkAdapter {
             WafAction::WafRecover => {
                 self.remote.set_healthy(true);
                 self.coord
-                    .recover_and_reconcile()
+                    .signal_waf_healthy_and_reconcile()
                     .await
-                    .expect("recover_and_reconcile");
+                    .expect("signal_waf_healthy_and_reconcile");
                 // Keep fake remote health aligned if coordinator refused recovery due to rate budget.
                 self.remote.set_healthy(self.coord.waf_healthy());
             }

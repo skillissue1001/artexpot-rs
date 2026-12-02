@@ -2,7 +2,7 @@
 //! `SensorAssets`, `DecoyMaze`, and `BlockCoordinator` (`specs/ShieldPolicy.tla`).
 
 use crate::canary::CANARY_KEY_BYTES;
-use crate::classifier::{RealRouteReason, RouteClassifier, RouteDecision};
+use crate::classifier::{RouteClassifier, RouteDecision};
 use crate::config::{CompiledShieldConfig, ConfigError, ConfigManager, ShieldConfig, ShieldMode};
 use crate::maze::DecoyMaze;
 use crate::sink::{BlockCoordinator, SinkError};
@@ -174,6 +174,9 @@ impl ShieldEngine {
         canary_key: [u8; CANARY_KEY_BYTES],
     ) -> Self {
         blocks.set_mode(config.snapshot().config.mode);
+        if store.policy_state().paused {
+            blocks.set_paused_from_disk(true);
+        }
         Self {
             config,
             store,
@@ -228,17 +231,14 @@ impl ShieldEngine {
             self.config.set_mode(pol.mode);
             self.blocks.set_mode(pol.mode);
             self.blocks.set_paused_from_disk(pol.paused);
-            if pol.paused {
-                if !self.blocks.local().active_blocks(now_secs()).is_empty() {
-                    let _ = self.blocks.local().clear_all_local();
-                }
-            } else {
+            if !pol.paused {
                 let _ = self.blocks.local().sync_from_disk(now_secs());
             }
         }
     }
     pub async fn sync_from_disk_async(self: &Arc<Self>) {
-        if !self.store.policy_needs_sync() && !self.blocks.local().needs_sync() {
+        let pause_desync = self.store.policy_state().paused != self.blocks.is_paused();
+        if !self.store.policy_needs_sync() && !self.blocks.local().needs_sync() && !pause_desync {
             return;
         }
         let eng = Arc::clone(self);
@@ -249,6 +249,7 @@ impl ShieldEngine {
         self.store.set_mode(mode)?;
         let prev = self.config.set_mode(mode);
         self.blocks.set_mode(mode);
+        self.blocks.resume_shield();
         if prev != mode
             && let Some(tr) = &self.policy_trace
         {
@@ -473,28 +474,21 @@ impl ShieldEngine {
             req_id: &req_id,
         };
         match RouteClassifier::classify_compiled(&snap, method, raw_path, headers) {
-            RouteDecision::PassReal(reason) => {
+            RouteDecision::PassReal(_) => {
                 if let Some(tr) = &self.policy_trace {
                     tr.record_action(
                         "RequestRealRoute",
                         json!({ "lastOutcome": "pass_real", "realRouteDiverted": false }),
                     );
                 }
-                let detail = match reason {
-                    RealRouteReason::VerifiedBot => "verified_bot",
-                    RealRouteReason::WellKnown => "well_known",
-                    RealRouteReason::WriteOrNonRead => "write_or_non_read",
-                    RealRouteReason::InvalidOrTraversalPath => "invalid_or_traversal",
-                    RealRouteReason::PublicRoute => "public_route",
-                };
                 ShieldReply {
-                    status: StatusCode::OK,
-                    content_type: "application/json; charset=utf-8",
-                    body: format!("{{\"decision\":\"pass-real\",\"reason\":\"{detail}\"}}\n"),
+                    status: StatusCode::NOT_FOUND,
+                    content_type: "text/plain; charset=utf-8",
+                    body: "Not Found\n".into(),
                     request_id: req_id,
                     decision: "pass-real",
                     retry_after_secs: None,
-                    noindex: false,
+                    noindex: true,
                     pass_real: true,
                 }
             }

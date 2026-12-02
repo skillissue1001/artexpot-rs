@@ -307,6 +307,7 @@ async fn handle_status(State(state): State<RouterState>, req: Request<Body>) -> 
         "active_sessions": engine.store().session_count(), "active_blocks": engine.blocks().local().active_blocks(now_secs()).len(),
         "probe_mode": cfg.probe_mode, "probe_paths": cfg.probe_paths.len(), "journey_prefix": cfg.journey_prefix,
         "block_ttl_secs": cfg.block_ttl_secs, "rpm_budget": cfg.rpm_budget,
+        "require_edge_auth": cfg.require_edge_auth, "trusted_proxies": cfg.trusted_proxies,
     });
     (
         StatusCode::OK,

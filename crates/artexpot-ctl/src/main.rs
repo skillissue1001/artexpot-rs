@@ -30,14 +30,17 @@ type AnyErr = Box<dyn Error>;
     about = "Defensive operator CLI for artexpot-rs"
 )]
 struct Cli {
+    /// Root state directory (contains keys/, pub.json, c2/v2/)
     #[arg(long, env = "ARTEXPOT_STATE", default_value = "/state")]
     state_dir: PathBuf,
+    /// Shield state directory (strictly isolated from artexpot-server keys)
     #[arg(
         long,
         env = "ARTEXPOT_SHIELD_STATE",
         default_value = "/var/lib/artexpot-shield"
     )]
     shield_state_dir: PathBuf,
+    /// Shared 32-byte S3 canary HMAC key path
     #[arg(
         long,
         env = "ARTEXPOT_SHIELD_CANARY_KEY",
@@ -57,6 +60,7 @@ enum ModeArg {
 
 #[derive(Subcommand, Debug)]
 enum ShieldCommand {
+    /// Initialize shield.json (Observe mode), policy.json, and dedicated 0600 s3_canary.key
     Init {
         #[arg(long, default_value = "artexpot-shield-default-seed")]
         site_seed: String,
@@ -65,11 +69,14 @@ enum ShieldCommand {
         #[arg(long)]
         force: bool,
     },
+    /// Switch Shield mode between observe (safe default), enforce, or off (emergency pause)
     Mode {
         #[arg(value_enum)]
         mode: ModeArg,
     },
+    /// Print current Shield mode, generation, active blocks, and route summary
     Status,
+    /// Dry-run route classification against current shield.json without mutating state
     PreviewRoute {
         path: String,
         #[arg(long, default_value = "GET")]
@@ -77,34 +84,39 @@ enum ShieldCommand {
         #[arg(long)]
         verified_bot: bool,
     },
+    /// Emit Mode 1 async Watch sensor script tag with exact SHA-384 SRI integrity hash
     Snippet {
         #[arg(long, default_value = "https://shield.example.invalid")]
         origin: String,
     },
-    Unblock {
-        source: String,
-    },
+    /// Immediately unblock a source IP from local Shield blocks
+    Unblock { source: String },
+    /// Print recent Shield activity events as JSON
     Activity {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Run an isolated local end-to-end Shield self-test
     Selftest,
 }
 
 #[derive(Subcommand, Debug)]
 enum Command {
+    /// Generate an RSA-3072 PKCS#1 v1.5 signing keypair
     Keygen {
         #[arg(long)]
         force: bool,
         #[arg(long, default_value_t = 3072)]
         bits: usize,
     },
+    /// Initialize v2 state directory and server MODP-2048 DH key
     Init {
         #[arg(long, default_value = "/v2/telemetry")]
         path: String,
         #[arg(long, default_value_t = 3600)]
         life: u64,
     },
+    /// Register a lab canary (serialized with server via POSIX flock)
     Register {
         canary: String,
         #[arg(long, default_value_t = 43200)]
@@ -114,18 +126,21 @@ enum Command {
         #[arg(long)]
         force: bool,
     },
-    Unregister {
-        canary: String,
-    },
+    /// Remove a canary registration (serialized with server via POSIX flock)
+    Unregister { canary: String },
+    /// List registrations, sessions, and recent alerts
     List,
+    /// Print recent timeline events
     Timeline {
         #[arg(long, default_value_t = 50)]
         limit: usize,
     },
+    /// Run a local loopback protocol self-test against the initialized state store
     Selftest {
         #[arg(long, default_value = "selftest-loopback-1")]
         canary: String,
     },
+    /// Manage the self-hosted HTTP deception shield (`artexpot-shield`)
     Shield {
         #[command(subcommand)]
         cmd: ShieldCommand,
@@ -419,4 +434,30 @@ async fn run_shield_selftest() -> Result<(), AnyErr> {
     }.await;
     let _ = fs::remove_dir_all(&base);
     res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn shield_subcommand_help_describes_commands_and_emergency_pause() {
+        let mut cmd = Cli::command();
+        let shield = cmd
+            .find_subcommand_mut("shield")
+            .expect("shield subcommand");
+        let help = shield.render_help().to_string();
+        for expected in [
+            "Manage the self-hosted HTTP deception shield",
+            "off (emergency pause)",
+            "Initialize shield.json",
+            "Immediately unblock a source IP",
+        ] {
+            assert!(
+                help.contains(expected),
+                "missing {expected:?} in `artexpot-ctl shield --help`:\n{help}"
+            );
+        }
+    }
 }

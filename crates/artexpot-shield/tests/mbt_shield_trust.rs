@@ -33,6 +33,10 @@ const EDGE_NONCES: [&str; 1] = ["e1"];
 const BRIDGE_TOKENS: [(&str, &str); 1] = [("t1", "11111111111111111111111111111111")];
 const STEP_SECS: u64 = 65;
 const NONCE_RETENTION_SECS: u64 = STEP_SECS - 1; // expires cleanly on next Tick (+STEP_SECS)
+// Blocks installed over HTTP expire at the engine's real clock + TTL, not at the logical clock.
+// A TTL 15 s below STEP_SECS keeps every logical expiry exact while up to 15 s of real time pass
+// between building the adapter and the action (slow CI); TTL == STEP_SECS failed on any second boundary.
+const BLOCK_TTL_SECS: u64 = STEP_SECS - 15;
 const SITE_SEED: &str = "mbt-shield-trust-seed";
 const MAX_TIME: u64 = 2; // ShieldTrustAndNonceFixed.cfg: MaxTime = 2
 
@@ -244,7 +248,7 @@ fn build_engine(state_dir: &Path, remote: Arc<ExternalWafSink>) -> Arc<ShieldEng
     let persisted_mode = store.policy_state().mode;
     let cfg = ShieldConfig {
         mode: persisted_mode,
-        block_ttl_secs: STEP_SECS,
+        block_ttl_secs: BLOCK_TTL_SECS,
         tarpit_delay_ms: 0,
         site_seed: SITE_SEED.to_string(),
         ..Default::default()
@@ -537,7 +541,8 @@ impl ShieldTrustAdapter {
             .ok()
             .and_then(|b| serde_json::from_slice(&b).ok())
             .unwrap_or_default();
-        // External WAF blocks from remote sink
+        // Coordinator in-memory remote blocks and external WAF blocks
+        let remote_mem = self.engine.blocks().remote_blocks_snapshot();
         let remote_actual = self.remote.snapshot();
 
         let mut local_blocks = BTreeMap::new();
@@ -548,17 +553,8 @@ impl ShieldTrustAdapter {
 
         for (model_src, ip) in SOURCES {
             let l_exp = active_local.get(ip).copied().unwrap_or(0);
-            let rm_exp = disk
-                .remote_blocks
-                .get(ip)
-                .copied()
-                .filter(|&e| e > wall_now)
-                .unwrap_or(0);
-            let ra_exp = remote_actual
-                .get(ip)
-                .copied()
-                .filter(|&e| e > wall_now)
-                .unwrap_or(0);
+            let rm_exp = remote_mem.get(ip).copied().unwrap_or(0);
+            let ra_exp = remote_actual.get(ip).copied().unwrap_or(0);
             let d_exp = disk
                 .blocks
                 .get(ip)
