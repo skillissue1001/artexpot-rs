@@ -6,7 +6,7 @@ UNMUTATED_RC: 0
 UNMUTATED_VERDICT: PASS
 MUTANT_RC: 101
 MUTANT_VERDICT: FAIL
-ELAPSED_SECS: 13.58
+ELAPSED_SECS: 9.74
 
 === FIND ===
         if paused || mode == ShieldMode::Observe {
@@ -20,7 +20,7 @@ ELAPSED_SECS: 13.58
 === UNMUTATED OUTPUT ===
    Compiling artexpot-proto v0.3.1 (/m/crates/artexpot-proto)
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 6.01s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.98s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/895abeda32ef8b34/out/artexpot_shield-895abeda32ef8b34)
 
 running 1 test
@@ -50,7 +50,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 2 filtered out; fini
 
 running 0 tests
 
-test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 8 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 10 filtered out; finished in 0.00s
 
    Doc-tests artexpot_shield
 
@@ -60,7 +60,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 === MUTANT OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 3.42s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.58s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/895abeda32ef8b34/out/artexpot_shield-895abeda32ef8b34)
 
 running 1 test
@@ -70,7 +70,7 @@ failures:
 
 ---- sink::tests::observe_mode_check_source_fail_open_always_allows stdout ----
 
-thread 'sink::tests::observe_mode_check_source_fail_open_always_allows' (1367) panicked at crates/artexpot-shield/src/sink.rs:1292:9:
+thread 'sink::tests::observe_mode_check_source_fail_open_always_allows' (1398) panicked at crates/artexpot-shield/src/sink.rs:1346:9:
 assertion failed: !coord.check_source_fail_open("203.0.113.9")
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 

@@ -6,7 +6,7 @@ UNMUTATED_RC: 0
 UNMUTATED_VERDICT: PASS
 MUTANT_RC: 101
 MUTANT_VERDICT: FAIL
-ELAPSED_SECS: 11.95
+ELAPSED_SECS: 9.53
 
 === FIND ===
         Ok(self.bridge_nonces.record(nonce, expiry, now)?)
@@ -21,18 +21,18 @@ ELAPSED_SECS: 11.95
 
 === UNMUTATED OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.57s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.48s
      Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/92fbaaba68724e88/out/mbt_shield_trust-92fbaaba68724e88)
 
 running 2 tests
 test fixture_pins_match_committed_spec_and_config ... ok
 test shield_trust_and_nonce_mbt_path_conformance ... ok
 
-test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.81s
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.78s
 
 === MUTANT OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.39s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.31s
      Running tests/mbt_shield_trust.rs (/target/debug/build/artexpot-shield/92fbaaba68724e88/out/mbt_shield_trust-92fbaaba68724e88)
 
 running 2 tests
@@ -46,7 +46,7 @@ ShieldTrustAndNonce MBT summary: paths=183, steps=655, refused_checks=1971 (hori
   category refused:S3BridgeEscalate(t1,s1) (count=16): sample=path 10 step 3 (S3BridgeEscalate(t1,s1)) refused 'S3BridgeEscalate(t1,s1)': accepted=true before=TrustModelState { now: 0, mode: "enforce", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 1, "s2": 0}, remote_blocks_mem: {"s1": 1, "s2": 0}, remote_blocks_actual: {"s1": 1, "s2": 0}, blocks_disk: {"s1": 1, "s2": 0}, minted_canary: {"s1": true, "s2": false}, bridge_seen: {"t1"}, bridge_accepts: {"t1": 1}, authz_returned_403_in_observe: false, unbound_escalation: false } after=TrustModelState { now: 0, mode: "enforce", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 1, "s2": 0}, remote_blocks_mem: {"s1": 1, "s2": 0}, remote_blocks_actual: {"s1": 1, "s2": 0}, blocks_disk: {"s1": 1, "s2": 0}, minted_canary: {"s1": true, "s2": false}, bridge_seen: {"t1"}, bridge_accepts: {"t1": 2}, authz_returned_403_in_observe: false, unbound_escalation: false }
   category refused:S3BridgeEscalate(t1,s2) (count=4): sample=path 63 step 2 (S3BridgeEscalate(t1,s1)) refused 'S3BridgeEscalate(t1,s2)': accepted=true before=TrustModelState { now: 0, mode: "enforce", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 0, "s2": 0}, remote_blocks_mem: {"s1": 0, "s2": 0}, remote_blocks_actual: {"s1": 0, "s2": 0}, blocks_disk: {"s1": 0, "s2": 0}, minted_canary: {"s1": false, "s2": true}, bridge_seen: {"t1"}, bridge_accepts: {"t1": 0}, authz_returned_403_in_observe: false, unbound_escalation: false } after=TrustModelState { now: 0, mode: "enforce", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 0, "s2": 1}, remote_blocks_mem: {"s1": 0, "s2": 1}, remote_blocks_actual: {"s1": 0, "s2": 1}, blocks_disk: {"s1": 0, "s2": 1}, minted_canary: {"s1": false, "s2": true}, bridge_seen: {"t1"}, bridge_accepts: {"t1": 1}, authz_returned_403_in_observe: false, unbound_escalation: false }
 
-thread 'shield_trust_and_nonce_mbt_path_conformance' (722) panicked at crates/artexpot-shield/tests/mbt_shield_trust.rs:772:5:
+thread 'shield_trust_and_nonce_mbt_path_conformance' (726) panicked at crates/artexpot-shield/tests/mbt_shield_trust.rs:772:5:
 ShieldTrustAndNonce MBT found 20 divergence(s); first: path 10 step 3 (S3BridgeEscalate(t1,s1)) refused 'S3BridgeEscalate(t1,s1)': accepted=true before=TrustModelState { now: 0, mode: "enforce", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 1, "s2": 0}, remote_blocks_mem: {"s1": 1, "s2": 0}, remote_blocks_actual: {"s1": 1, "s2": 0}, blocks_disk: {"s1": 1, "s2": 0}, minted_canary: {"s1": true, "s2": false}, bridge_seen: {"t1"}, bridge_accepts: {"t1": 1}, authz_returned_403_in_observe: false, unbound_escalation: false } after=TrustModelState { now: 0, mode: "enforce", edge_nonces: {"e1": 0}, edge_active_window: {"e1": 0}, beacon_nonces: {}, local_blocks: {"s1": 1, "s2": 0}, remote_blocks_mem: {"s1": 1, "s2": 0}, remote_blocks_actual: {"s1": 1, "s2": 0}, blocks_disk: {"s1": 1, "s2": 0}, minted_canary: {"s1": true, "s2": false}, bridge_seen: {"t1"}, bridge_accepts: {"t1": 2}, authz_returned_403_in_observe: false, unbound_escalation: false }
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
@@ -54,6 +54,6 @@ note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 failures:
     shield_trust_and_nonce_mbt_path_conformance
 
-test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.74s
+test result: FAILED. 1 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.75s
 
 error: test failed, to rerun pass `-p artexpot-shield --test mbt_shield_trust`

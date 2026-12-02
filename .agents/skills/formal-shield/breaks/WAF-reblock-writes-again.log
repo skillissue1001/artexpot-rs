@@ -6,7 +6,7 @@ UNMUTATED_RC: 0
 UNMUTATED_VERDICT: PASS
 MUTANT_RC: 101
 MUTANT_VERDICT: FAIL
-ELAPSED_SECS: 5.47
+ELAPSED_SECS: 5.36
 
 === FIND ===
             if let Some(existing) = self.local.active_expiry(source, now) {
@@ -20,17 +20,17 @@ ELAPSED_SECS: 5.47
 
 === UNMUTATED OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.83s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.94s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/895abeda32ef8b34/out/artexpot_shield-895abeda32ef8b34)
 
 running 1 test
 test sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active ... ok
 
-test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.02s
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.03s
 
 === MUTANT OUTPUT ===
    Compiling artexpot-shield v0.3.1 (/m/crates/artexpot-shield)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.16s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.99s
      Running unittests src/lib.rs (/target/debug/build/artexpot-shield/895abeda32ef8b34/out/artexpot_shield-895abeda32ef8b34)
 
 running 1 test
@@ -40,16 +40,16 @@ failures:
 
 ---- sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active stdout ----
 
-thread 'sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active' (298) panicked at crates/artexpot-shield/src/sink.rs:1609:9:
+thread 'sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active' (298) panicked at crates/artexpot-shield/src/sink.rs:1663:9:
 assertion `left == right` failed
-  left: 1796199429
- right: 1796199369
+  left: 1796202844
+ right: 1796202784
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 
 failures:
     sink::tests::pause_reserves_write_slot_skips_local_only_and_block_dedups_active
 
-test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.02s
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 44 filtered out; finished in 0.03s
 
 error: test failed, to rerun pass `-p artexpot-shield --lib`
