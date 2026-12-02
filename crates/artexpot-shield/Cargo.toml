@@ -10,7 +10,6 @@ axum.workspace = true
 base64.workspace = true
 clap.workspace = true
 hex.workspace = true
-hmac.workspace = true
 http.workspace = true
 ipnet.workspace = true
 libc.workspace = true
@@ -20,13 +19,13 @@ rustls.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
-subtle.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
 webpki-roots.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 rcgen.workspace = true
 tempfile.workspace = true
 tower.workspace = true

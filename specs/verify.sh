@@ -37,6 +37,7 @@ check_pass TlsListenerFixed.cfg TlsListener.tla
 check_pass ShieldPolicyFixed.cfg ShieldPolicy.tla
 check_pass ShieldBudgetAndSessionFixed.cfg ShieldBudgetAndSession.tla
 check_pass WafBlockSinkFixed.cfg WafBlockSink.tla
+check_pass ShieldTrustAndNonceFixed.cfg ShieldTrustAndNonce.tla
 
 echo ""
 echo "== Reproducing upstream NebuSec/ArtexPot@45e6add bugs =="
@@ -56,6 +57,9 @@ check_fail ShieldBudgetBuggyUnbounded.cfg ShieldBudgetAndSession.tla BoundedSess
 check_fail ShieldBudgetBuggyNonce.cfg ShieldBudgetAndSession.tla EdgeNonceAcceptedAtMostOnce
 check_fail WafBlockSinkBuggyStaleBlock.cfg WafBlockSink.tla WafBlockBoundedTTL
 check_fail WafBlockSinkBuggyFailClosed.cfg WafBlockSink.tla FailOpenOnAdapterOrWafFailure
+check_fail ShieldTrustAndNonceBuggyBeacon.cfg ShieldTrustAndNonce.tla EdgeNonceNotEvictedByBeacon
+check_fail ShieldTrustAndNonceBuggyObserve.cfg ShieldTrustAndNonce.tla ObserveNeverBlocksAuthz
+check_fail ShieldTrustAndNonceBuggyS3Replay.cfg ShieldTrustAndNonce.tla S3BridgeReplayAndBindingSafe
 
 echo ""
 echo "All formal verification checks matched expected verdicts."

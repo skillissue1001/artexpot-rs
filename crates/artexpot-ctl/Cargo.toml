@@ -10,6 +10,7 @@ artexpot-shield = { path = "../artexpot-shield" }
 clap.workspace = true
 hex.workspace = true
 http.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 

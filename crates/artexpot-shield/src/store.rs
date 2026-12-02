@@ -1,34 +1,26 @@
-//! Flock-backed decoy session store, disk-persisted nonce cache, per-source RPM
-//! budget limiter, bounded session cardinality, and JSONL telemetry.
-//!
-//! Governed by `specs/ShieldBudgetAndSession.tla`:
-//! - `PerSourceBudgetEnforced`
-//! - `BoundedSessionCardinality`
-//! - `EdgeNonceAcceptedAtMostOnce`
-//! - `NoStalePolicyClobber`
+//! Flock-backed decoy session store, bounded RPM budgets, ReplayLog nonces, and tag->source map.
 
 use crate::config::ShieldMode;
-use artexpot_proto::state::{append_jsonl_default, format_utc_rfc3339_now};
+use artexpot_proto::state::{
+    FileLock, FileStamp, ReplayLog, append_jsonl_value, file_stamp, format_utc_rfc3339_now,
+    read_jsonl_tail_file, write_bytes_atomic,
+};
 use artexpot_proto::trace::TraceRecorder;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::fmt;
+use std::fs::{self, File};
+use std::io::{self, BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, MutexGuard};
 use thiserror::Error;
 
-static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub use artexpot_proto::state::now_unix_u64 as now_secs;
 
-/// Default retention window for disk-persisted edge nonces (exceeds the ±60s edge clock skew window).
 pub const DEFAULT_NONCE_RETENTION_SECS: u64 = 300;
-/// Default maximum entries kept in `seen_nonces.log` before flock-guarded compaction runs.
 pub const DEFAULT_MAX_NONCES: usize = 16_384;
+pub const DEFAULT_MAX_BEACON_NONCES: usize = 16_384;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -38,67 +30,6 @@ pub enum StoreError {
     Json(#[from] serde_json::Error),
 }
 
-/// Exclusive POSIX flock guard over `<state_dir>/.shield.lock`.
-pub struct FlockGuard {
-    file: File,
-}
-
-impl FlockGuard {
-    pub fn acquire(state_dir: &Path) -> io::Result<Self> {
-        fs::create_dir_all(state_dir)?;
-        let lock_path = state_dir.join(".shield.lock");
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .truncate(false)
-            .open(&lock_path)?;
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        Ok(Self { file })
-    }
-}
-
-impl Drop for FlockGuard {
-    fn drop(&mut self) {
-        unsafe {
-            libc::flock(self.file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-pub fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-pub fn write_json_atomic<T: Serialize>(path: &Path, val: &T, mode: u32) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-    let data = serde_json::to_vec_pretty(val)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mut f = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(mode)
-        .open(&tmp)?;
-    f.write_all(&data)?;
-    f.sync_all()?;
-    drop(f);
-    fs::set_permissions(&tmp, fs::Permissions::from_mode(mode))?;
-    fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-/// Persisted cross-process policy state synchronized via POSIX flock.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PolicyState {
     pub mode: ShieldMode,
@@ -106,7 +37,6 @@ pub struct PolicyState {
     pub paused: bool,
     pub updated_at: String,
 }
-
 impl Default for PolicyState {
     fn default() -> Self {
         Self {
@@ -125,13 +55,12 @@ pub enum SourceTrapState {
     Trapped,
     Blocked,
 }
-
 impl SourceTrapState {
     pub fn as_str(self) -> &'static str {
         match self {
-            SourceTrapState::Clean => "clean",
-            SourceTrapState::Trapped => "trapped",
-            SourceTrapState::Blocked => "blocked",
+            Self::Clean => "clean",
+            Self::Trapped => "trapped",
+            Self::Blocked => "blocked",
         }
     }
 }
@@ -140,6 +69,7 @@ impl SourceTrapState {
 pub struct SourceSession {
     pub state: SourceTrapState,
     pub decoy_served: bool,
+    pub probed_decoy: bool,
     pub lead_followed: bool,
     pub created_order: u64,
     pub last_seen_secs: u64,
@@ -159,26 +89,57 @@ struct StoreInner {
     rpm_budget: u32,
     order_seq: u64,
     sessions: HashMap<String, SourceSession>,
+    session_order: VecDeque<(u64, String)>,
     budgets: HashMap<String, BudgetWindow>,
-    seen_nonces_mem: HashSet<String>,
-    seen_nonces_disk: HashSet<String>,
-    nonce_timestamps: HashMap<String, u64>,
-    nonce_disk_lines: usize,
+    budget_order: VecDeque<String>,
+    canary_tags: HashMap<String, String>,
+    canary_tag_order: VecDeque<String>,
+    beacon_nonces: HashMap<Box<str>, u64>,
+    beacon_order: VecDeque<(u64, Box<str>)>,
     nonce_retention_secs: u64,
     nonce_max_entries: usize,
-    nonce_accepts: HashMap<String, u32>,
     policy_gen: u64,
     paused: bool,
+    policy_stamp: Option<FileStamp>,
+    trace_nonces: BTreeSet<String>,
 }
 
-/// Budget decision returned by `consume_budget`.
+impl StoreInner {
+    fn clear_throttles(&mut self) {
+        for b in self.budgets.values_mut() {
+            b.throttled = false;
+        }
+    }
+    fn policy_snapshot(&self) -> PolicyState {
+        PolicyState {
+            mode: self.mode,
+            policy_gen: self.policy_gen,
+            paused: self.paused,
+            updated_at: format_utc_rfc3339_now(),
+        }
+    }
+    fn evict_sessions_to_cap(&mut self) {
+        while self.sessions.len() > self.max_sessions {
+            let Some((ord, victim)) = self.session_order.pop_front() else {
+                break;
+            };
+            if self
+                .sessions
+                .get(&victim)
+                .is_some_and(|s| s.created_order == ord)
+            {
+                self.sessions.remove(&victim);
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BudgetDecision {
     Allowed,
     Throttled { retry_after_secs: u64 },
 }
 
-/// Structured event appended to `shield_events.jsonl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ShieldEvent {
     pub ts: String,
@@ -194,14 +155,61 @@ pub struct ShieldEvent {
     pub detail: Option<String>,
 }
 
-/// Flock-backed state store, bounded decoy session table, RPM budget tracker,
-/// and disk-persisted nonce replay cache.
-#[derive(Debug)]
 pub struct DecoySessionStore {
     state_dir: PathBuf,
+    edge_nonces: ReplayLog,
+    bridge_nonces: ReplayLog,
     inner: Mutex<StoreInner>,
     trace: Option<Arc<TraceRecorder>>,
     trace_sources: Vec<String>,
+}
+
+impl fmt::Debug for DecoySessionStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DecoySessionStore")
+            .field("state_dir", &self.state_dir)
+            .finish_non_exhaustive()
+    }
+}
+
+fn load_trace_nonces(path: &Path, now: i64) -> BTreeSet<String> {
+    let mut set = BTreeSet::new();
+    if let Ok(f) = File::open(path) {
+        for t in BufReader::new(f).lines().map_while(Result::ok) {
+            let t = t.trim();
+            if let mut p = t.split_whitespace()
+                && let (Some(k), Some(seen)) = (p.next(), p.next())
+                && seen
+                    .parse::<i64>()
+                    .is_ok_and(|s| s.saturating_add(DEFAULT_NONCE_RETENTION_SECS as i64) >= now)
+            {
+                set.insert(k.to_string());
+            }
+        }
+    }
+    set
+}
+
+fn read_policy_or_default(path: &Path) -> Result<PolicyState, StoreError> {
+    if path.exists() {
+        Ok(serde_json::from_slice(&fs::read(path)?)?)
+    } else {
+        Ok(PolicyState::default())
+    }
+}
+fn is_lower_hex(s: &str, len: usize) -> bool {
+    s.len() == len
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+fn valid_nonce(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_whitespace)
+}
+
+enum PolicyTraceKind {
+    SetMode,
+    CliBump,
+    None,
 }
 
 impl DecoySessionStore {
@@ -212,9 +220,6 @@ impl DecoySessionStore {
     ) -> Result<Self, StoreError> {
         Self::load_inner(state_dir.into(), max_sessions, rpm_budget, None)
     }
-
-    /// Load store with a production `TraceRecorder` for `ShieldBudgetAndSession.tla`.
-    /// When reloading over an existing `seen_nonces.log`, emits `DaemonRestart`.
     pub fn load_with_trace(
         state_dir: impl Into<PathBuf>,
         max_sessions: usize,
@@ -223,12 +228,15 @@ impl DecoySessionStore {
     ) -> Result<Self, StoreError> {
         Self::load_inner(state_dir.into(), max_sessions, rpm_budget, Some(trace))
     }
-
-    /// Declare the fixed source domain for TLA+ total-function trace snapshots
-    /// (`rpmCount`, `throttled`) when live tracing is enabled.
     pub fn with_trace_sources(mut self, sources: &[&str]) -> Self {
         self.trace_sources = sources.iter().map(|s| (*s).to_string()).collect();
         self
+    }
+    fn lock(&self) -> MutexGuard<'_, StoreInner> {
+        self.inner.lock().expect("store lock poisoned")
+    }
+    fn lock_path(&self) -> PathBuf {
+        self.state_dir.join(".shield.lock")
     }
 
     fn load_inner(
@@ -238,607 +246,463 @@ impl DecoySessionStore {
         trace: Option<Arc<TraceRecorder>>,
     ) -> Result<Self, StoreError> {
         fs::create_dir_all(&state_dir)?;
-        let _lock = FlockGuard::acquire(&state_dir)?;
-
         let policy_path = state_dir.join("policy.json");
-        let policy = if policy_path.exists() {
-            serde_json::from_slice::<PolicyState>(&fs::read(&policy_path)?)?
-        } else {
-            let default_policy = PolicyState::default();
-            write_json_atomic(&policy_path, &default_policy, 0o644)?;
-            default_policy
+        let policy = {
+            let _lock = FileLock::acquire(&state_dir.join(".shield.lock"))?;
+            if policy_path.exists() {
+                serde_json::from_slice(&fs::read(&policy_path)?)?
+            } else {
+                let p = PolicyState::default();
+                write_bytes_atomic(&policy_path, &serde_json::to_vec_pretty(&p)?, 0o644)?;
+                p
+            }
         };
-
-        let nonce_path = state_dir.join("seen_nonces.log");
-        let existed = nonce_path.exists();
-        let now = now_secs();
-        let mut seen = HashSet::new();
-        let mut nonce_timestamps = HashMap::new();
-        let mut accepts = HashMap::new();
-        let mut disk_lines = 0usize;
-        if existed && let Ok(f) = File::open(&nonce_path) {
-            for line in BufReader::new(f).lines().map_while(Result::ok) {
-                let mut parts = line.split_whitespace();
-                let Some(n) = parts.next() else {
-                    continue;
-                };
-                disk_lines += 1;
-                let ts = parts
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(now);
-                if now.saturating_sub(ts) <= DEFAULT_NONCE_RETENTION_SECS {
-                    seen.insert(n.to_string());
-                    nonce_timestamps.insert(n.to_string(), ts);
-                    accepts.insert(n.to_string(), 1);
-                }
-            }
-            if disk_lines > seen.len() {
-                let _ = Self::rewrite_nonces_compacted(&nonce_path, &nonce_timestamps);
-                disk_lines = seen.len();
-            }
-        }
-
-        if existed && let Some(ref tr) = trace {
-            let mut nonces_sorted: Vec<&String> = seen.iter().collect();
-            nonces_sorted.sort();
+        let (policy_stamp, now, nonce_path) = (
+            file_stamp(&policy_path),
+            now_secs() as i64,
+            state_dir.join("seen_nonces.log"),
+        );
+        let edge_nonces = ReplayLog::open(
+            &nonce_path,
+            DEFAULT_MAX_NONCES,
+            DEFAULT_MAX_NONCES,
+            DEFAULT_NONCE_RETENTION_SECS as i64,
+            now,
+        )?;
+        let bridge_nonces = ReplayLog::open(
+            state_dir.join("s3_bridge_nonces.log"),
+            DEFAULT_MAX_NONCES,
+            DEFAULT_MAX_NONCES,
+            0,
+            now,
+        )?;
+        let trace_nonces = if let Some(tr) = &trace
+            && edge_nonces.existed_on_load()
+        {
+            let set = load_trace_nonces(&nonce_path, now);
+            let sorted: Vec<&String> = set.iter().collect();
             tr.record_action(
                 "DaemonRestart",
-                json!({
-                    "seenNoncesMem": nonces_sorted,
-                    "writerLoadedGen": 0,
-                }),
+                json!({ "seenNoncesMem": sorted, "writerLoadedGen": 0 }),
             );
-        }
-
+            set
+        } else {
+            BTreeSet::new()
+        };
         Ok(Self {
             state_dir,
+            edge_nonces,
+            bridge_nonces,
+            trace,
+            trace_sources: Vec::new(),
             inner: Mutex::new(StoreInner {
                 mode: policy.mode,
                 max_sessions: max_sessions.max(1),
                 rpm_budget: rpm_budget.max(1),
                 order_seq: 0,
                 sessions: HashMap::new(),
+                session_order: VecDeque::new(),
                 budgets: HashMap::new(),
-                seen_nonces_mem: seen.clone(),
-                seen_nonces_disk: seen,
-                nonce_timestamps,
-                nonce_disk_lines: disk_lines,
+                budget_order: VecDeque::new(),
+                canary_tags: HashMap::new(),
+                canary_tag_order: VecDeque::new(),
+                beacon_nonces: HashMap::new(),
+                beacon_order: VecDeque::new(),
                 nonce_retention_secs: DEFAULT_NONCE_RETENTION_SECS,
                 nonce_max_entries: DEFAULT_MAX_NONCES,
-                nonce_accepts: accepts,
                 policy_gen: policy.policy_gen,
                 paused: policy.paused,
+                policy_stamp,
+                trace_nonces,
             }),
-            trace,
-            trace_sources: Vec::new(),
         })
     }
 
-    fn rewrite_nonces_compacted(
-        nonce_path: &Path,
-        nonce_timestamps: &HashMap<String, u64>,
-    ) -> io::Result<()> {
-        if let Some(parent) = nonce_path.parent()
-            && !parent.as_os_str().is_empty()
+    pub fn with_nonce_limits(mut self, retention_secs: u64, max_entries: usize) -> Self {
+        let cap = max_entries.max(1);
         {
-            fs::create_dir_all(parent)?;
+            let mut g = self.lock();
+            g.nonce_retention_secs = retention_secs.max(1);
+            g.nonce_max_entries = cap;
         }
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let tmp = nonce_path.with_extension(format!("tmp.{}.{seq}", std::process::id()));
-        {
-            let mut f = OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .mode(0o600)
-                .open(&tmp)?;
-            let mut entries: Vec<(&String, &u64)> = nonce_timestamps.iter().collect();
-            entries.sort_by(|a, b| a.1.cmp(b.1).then_with(|| a.0.cmp(b.0)));
-            for (nonce, ts) in entries {
-                writeln!(f, "{nonce} {ts}")?;
-            }
-            f.sync_all()?;
-        }
-        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
-        fs::rename(&tmp, nonce_path)?;
-        Ok(())
-    }
-
-    /// Configure nonce retention window and compaction cap (primarily for tests/tuning).
-    pub fn with_nonce_limits(self, retention_secs: u64, max_entries: usize) -> Self {
-        {
-            let mut inner = self.inner.lock().expect("store lock poisoned");
-            inner.nonce_retention_secs = retention_secs.max(1);
-            inner.nonce_max_entries = max_entries.max(1);
-        }
+        self.edge_nonces = ReplayLog::open(
+            self.nonces_path(),
+            cap,
+            cap,
+            retention_secs.max(1) as i64,
+            now_secs() as i64,
+        )
+        .expect("reopen nonce log");
         self
     }
 
     pub fn state_dir(&self) -> &Path {
         &self.state_dir
     }
-
     pub fn policy_path(&self) -> PathBuf {
         self.state_dir.join("policy.json")
     }
-
     pub fn events_path(&self) -> PathBuf {
         self.state_dir.join("shield_events.jsonl")
     }
-
     pub fn nonces_path(&self) -> PathBuf {
         self.state_dir.join("seen_nonces.log")
     }
+    pub fn policy_needs_sync(&self) -> bool {
+        self.lock().policy_stamp != file_stamp(&self.policy_path())
+    }
+    pub fn policy_state(&self) -> PolicyState {
+        self.lock().policy_snapshot()
+    }
 
-    /// Reload persisted `policy.json` under flock so CLI mode/pause changes
-    /// propagate live into running daemons without restarts.
     pub fn sync_policy_from_disk(&self) -> Result<PolicyState, StoreError> {
-        let _lock = FlockGuard::acquire(&self.state_dir)?;
         let path = self.policy_path();
-        let policy = if path.exists() {
-            serde_json::from_slice::<PolicyState>(&fs::read(&path)?)?
-        } else {
-            PolicyState::default()
-        };
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        let prev_mode = inner.mode;
-        inner.mode = policy.mode;
-        inner.policy_gen = policy.policy_gen;
-        inner.paused = policy.paused;
-        if policy.mode == ShieldMode::Observe && prev_mode != ShieldMode::Observe {
-            for b in inner.budgets.values_mut() {
-                b.throttled = false;
-            }
+        if self.lock().policy_stamp == file_stamp(&path) {
+            return Ok(self.policy_state());
+        }
+        let _lock = FileLock::acquire(&self.lock_path())?;
+        let (policy, stamp) = (read_policy_or_default(&path)?, file_stamp(&path));
+        let mut g = self.lock();
+        let prev = g.mode;
+        g.mode = policy.mode;
+        g.policy_gen = policy.policy_gen;
+        g.paused = policy.paused;
+        g.policy_stamp = stamp;
+        if policy.mode == ShieldMode::Observe && prev != ShieldMode::Observe {
+            g.clear_throttles();
         }
         Ok(policy)
     }
 
-    pub fn policy_state(&self) -> PolicyState {
-        let inner = self.inner.lock().expect("store lock poisoned");
-        PolicyState {
-            mode: inner.mode,
-            policy_gen: inner.policy_gen,
-            paused: inner.paused,
-            updated_at: format_utc_rfc3339_now(),
+    pub fn apply_runtime_limits(&self, mode: ShieldMode, max_sessions: usize, rpm_budget: u32) {
+        let mut g = self.lock();
+        g.mode = mode;
+        g.max_sessions = max_sessions.max(1);
+        g.rpm_budget = rpm_budget.max(1);
+        if mode == ShieldMode::Observe {
+            g.clear_throttles();
         }
+        g.evict_sessions_to_cap();
     }
 
-    /// Update policy mode under exclusive POSIX flock, advancing `policy_gen`
-    /// monotonically (`NoStalePolicyClobber`).
-    pub fn set_mode(&self, new_mode: ShieldMode) -> Result<PolicyState, StoreError> {
-        let _lock = FlockGuard::acquire(&self.state_dir)?;
+    fn update_policy(
+        &self,
+        mutate: impl FnOnce(&mut PolicyState),
+        kind: PolicyTraceKind,
+    ) -> Result<PolicyState, StoreError> {
+        let _lock = FileLock::acquire(&self.lock_path())?;
         let path = self.policy_path();
-        let mut disk = if path.exists() {
-            serde_json::from_slice::<PolicyState>(&fs::read(&path)?)?
-        } else {
-            PolicyState::default()
-        };
-
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        let mode_changed = disk.mode != new_mode;
-        let loaded_gen = disk.policy_gen;
-
-        if let Some(ref tr) = self.trace {
-            if mode_changed {
-                if new_mode == ShieldMode::Observe {
-                    for b in inner.budgets.values_mut() {
-                        b.throttled = false;
-                    }
-                }
-                tr.record_action(
-                    "SwitchMode",
-                    json!({
-                        "mode": new_mode.as_str(),
-                    }),
-                );
-            }
-            tr.record_action(
-                "PolicyBeginWrite",
-                json!({
-                    "writerLoadedGen": loaded_gen,
-                }),
-            );
-        }
-
-        disk.mode = new_mode;
-        disk.paused = false;
-        disk.policy_gen = disk.policy_gen.saturating_add(1);
-        disk.updated_at = format_utc_rfc3339_now();
-        write_json_atomic(&path, &disk, 0o644)?;
-
-        inner.mode = disk.mode;
-        inner.policy_gen = disk.policy_gen;
-        inner.paused = disk.paused;
-        if new_mode == ShieldMode::Observe {
-            for b in inner.budgets.values_mut() {
-                b.throttled = false;
-            }
-        }
-
-        if let Some(ref tr) = self.trace {
-            tr.record_action(
-                "PolicyFinishWrite",
-                json!({
-                    "policyGen": disk.policy_gen,
-                    "writerLoadedGen": 0,
-                    "staleClobber": false,
-                }),
-            );
-        }
-
-        Ok(disk)
-    }
-
-    /// Persist emergency pause (`mode = Observe`, `paused = true`) atomically
-    /// under exclusive POSIX flock (`artexpot-ctl shield mode off`).
-    pub fn set_mode_off(&self) -> Result<PolicyState, StoreError> {
-        let _lock = FlockGuard::acquire(&self.state_dir)?;
-        let path = self.policy_path();
-        let mut disk = if path.exists() {
-            serde_json::from_slice::<PolicyState>(&fs::read(&path)?)?
-        } else {
-            PolicyState::default()
-        };
-        disk.mode = ShieldMode::Observe;
-        disk.paused = true;
-        disk.policy_gen = disk.policy_gen.saturating_add(1);
-        disk.updated_at = format_utc_rfc3339_now();
-        write_json_atomic(&path, &disk, 0o644)?;
-
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        inner.mode = disk.mode;
-        inner.paused = disk.paused;
-        inner.policy_gen = disk.policy_gen;
-        for b in inner.budgets.values_mut() {
-            b.throttled = false;
-        }
-        Ok(disk)
-    }
-
-    /// Atomically bump policy_gen from an operator CLI action under flock.
-    pub fn set_paused(&self, paused: bool) -> Result<PolicyState, StoreError> {
-        let _lock = FlockGuard::acquire(&self.state_dir)?;
-        let path = self.policy_path();
-        let mut disk = if path.exists() {
-            serde_json::from_slice::<PolicyState>(&fs::read(&path)?)?
-        } else {
-            PolicyState::default()
-        };
-        disk.paused = paused;
-        disk.policy_gen = disk.policy_gen.saturating_add(1);
-        disk.updated_at = format_utc_rfc3339_now();
-        write_json_atomic(&path, &disk, 0o644)?;
-
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        inner.paused = disk.paused;
-        inner.policy_gen = disk.policy_gen;
-
-        if let Some(ref tr) = self.trace {
-            tr.record_action(
-                "PolicyCliBump",
-                json!({
-                    "policyGen": disk.policy_gen,
-                }),
-            );
-        }
-        Ok(disk)
-    }
-
-    /// Admit or look up a decoy session in Enforce mode with strict bounded
-    /// cardinality (`BoundedSessionCardinality`): evicts the oldest session
-    /// atomically when `sessions.len() >= max_sessions`.
-    pub fn admit_trapped_session(&self, source: &str) -> SourceSession {
-        let now = now_secs();
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        let already_present = inner.sessions.contains_key(source);
-        if !already_present
-            && inner.sessions.len() >= inner.max_sessions
-            && let Some(victim) = inner
-                .sessions
-                .iter()
-                .min_by_key(|(_, s)| s.created_order)
-                .map(|(k, _)| k.clone())
+        let mut disk = read_policy_or_default(&path)?;
+        let mut g = self.lock();
+        let (prev_mode, loaded_gen) = (disk.mode, disk.policy_gen);
+        mutate(&mut disk);
+        if let Some(tr) = &self.trace
+            && matches!(kind, PolicyTraceKind::SetMode)
         {
-            inner.sessions.remove(&victim);
+            if prev_mode != disk.mode {
+                if disk.mode == ShieldMode::Observe {
+                    g.clear_throttles();
+                }
+                tr.record_action("SwitchMode", json!({ "mode": disk.mode.as_str() }));
+            }
+            tr.record_action("PolicyBeginWrite", json!({ "writerLoadedGen": loaded_gen }));
         }
-        inner.order_seq = inner.order_seq.saturating_add(1);
-        let order = inner.order_seq;
-        let entry = inner
-            .sessions
-            .entry(source.to_string())
-            .or_insert_with(|| SourceSession {
-                state: SourceTrapState::Trapped,
-                decoy_served: true,
-                lead_followed: false,
-                created_order: order,
-                last_seen_secs: now,
-            });
-        if entry.state == SourceTrapState::Clean {
-            entry.state = SourceTrapState::Trapped;
+        disk.policy_gen = disk.policy_gen.saturating_add(1);
+        disk.updated_at = format_utc_rfc3339_now();
+        write_bytes_atomic(&path, &serde_json::to_vec_pretty(&disk)?, 0o644)?;
+        g.mode = disk.mode;
+        g.paused = disk.paused;
+        g.policy_gen = disk.policy_gen;
+        g.policy_stamp = file_stamp(&path);
+        if disk.mode == ShieldMode::Observe {
+            g.clear_throttles();
         }
-        entry.decoy_served = true;
-        entry.last_seen_secs = now;
-        let result = entry.clone();
+        if let Some(tr) = &self.trace {
+            match kind {
+                PolicyTraceKind::SetMode => tr.record_action("PolicyFinishWrite", json!({ "policyGen": disk.policy_gen, "writerLoadedGen": 0, "staleClobber": false })),
+                PolicyTraceKind::CliBump => tr.record_action("PolicyCliBump", json!({ "policyGen": disk.policy_gen })),
+                PolicyTraceKind::None => {}
+            }
+        }
+        Ok(disk)
+    }
 
-        if !already_present && let Some(ref tr) = self.trace {
-            let mut active: Vec<&String> = inner.sessions.keys().collect();
-            active.sort();
-            tr.record_action(
-                "AdmitSession",
-                json!({
-                    "sessions": active,
-                }),
+    pub fn set_mode(&self, new_mode: ShieldMode) -> Result<PolicyState, StoreError> {
+        self.update_policy(
+            |d| {
+                d.mode = new_mode;
+                d.paused = false;
+            },
+            PolicyTraceKind::SetMode,
+        )
+    }
+    pub fn set_mode_off(&self) -> Result<PolicyState, StoreError> {
+        self.update_policy(
+            |d| {
+                d.mode = ShieldMode::Observe;
+                d.paused = true;
+            },
+            PolicyTraceKind::None,
+        )
+    }
+    pub fn set_paused(&self, paused: bool) -> Result<PolicyState, StoreError> {
+        self.update_policy(|d| d.paused = paused, PolicyTraceKind::CliBump)
+    }
+    pub fn admit_trapped_session(&self, source: &str) -> SourceSession {
+        self.admit_trapped_session_kind(source, true)
+    }
+
+    pub fn admit_trapped_session_kind(&self, source: &str, is_probe: bool) -> SourceSession {
+        let (now, mut g) = (now_secs(), self.lock());
+        let existed = g.sessions.contains_key(source);
+        if !existed {
+            g.order_seq = g.order_seq.saturating_add(1);
+            let ord = g.order_seq;
+            g.sessions.insert(
+                source.to_string(),
+                SourceSession {
+                    state: SourceTrapState::Trapped,
+                    decoy_served: true,
+                    probed_decoy: is_probe,
+                    lead_followed: false,
+                    created_order: ord,
+                    last_seen_secs: now,
+                },
             );
+            g.session_order.push_back((ord, source.to_string()));
+            g.evict_sessions_to_cap();
+        } else if let Some(e) = g.sessions.get_mut(source) {
+            e.state = SourceTrapState::Trapped;
+            e.decoy_served = true;
+            e.probed_decoy |= is_probe;
+            e.lead_followed = false;
+            e.last_seen_secs = now;
+        }
+        let result = g.sessions.get(source).cloned().expect("session inserted");
+        if !existed && let Some(tr) = &self.trace {
+            let mut active: Vec<&String> = g.sessions.keys().collect();
+            active.sort();
+            tr.record_action("AdmitSession", json!({ "sessions": active }));
         }
         result
     }
 
     pub fn get_session(&self, source: &str) -> Option<SourceSession> {
-        let inner = self.inner.lock().expect("store lock poisoned");
-        inner.sessions.get(source).cloned()
+        self.lock().sessions.get(source).cloned()
     }
-
     pub fn mark_blocked(&self, source: &str) -> Option<SourceSession> {
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        let s = inner.sessions.get_mut(source)?;
-        if !s.decoy_served {
-            return None;
-        }
-        s.lead_followed = true;
+        let mut g = self.lock();
+        let s = g.sessions.get_mut(source).filter(|s| s.decoy_served)?;
         s.state = SourceTrapState::Blocked;
+        s.lead_followed = true;
         s.last_seen_secs = now_secs();
         Some(s.clone())
     }
-
+    pub fn reset_expired_block(&self, source: &str) {
+        if let Some(s) = self.lock().sessions.get_mut(source)
+            && s.state == SourceTrapState::Blocked
+        {
+            s.state = SourceTrapState::Trapped;
+            s.lead_followed = false;
+        }
+    }
     pub fn clear_session(&self, source: &str) -> bool {
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        inner.sessions.remove(source).is_some()
+        self.lock().sessions.remove(source).is_some()
     }
-
     pub fn clear_all_sessions(&self) {
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        inner.sessions.clear();
+        let mut g = self.lock();
+        g.sessions.clear();
+        g.session_order.clear();
     }
-
     pub fn session_count(&self) -> usize {
-        self.inner.lock().expect("store lock poisoned").sessions.len()
+        self.lock().sessions.len()
     }
 
-    /// Enforce per-source RPM budget (`PerSourceBudgetEnforced`).
-    /// Bypassed completely in `Observe` mode; returns `Throttled` (`429 + Retry-After`)
-    /// once `rpm_budget` requests are consumed within the 60-second window in `Enforce`.
-    pub fn consume_budget(&self, source: &str, now: u64) -> BudgetDecision {
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        let mode = inner.mode;
-        let max_rpm = inner.rpm_budget;
+    pub fn record_canary_tag(&self, tag: &str, source: &str) {
+        let mut g = self.lock();
+        let is_new = !g.canary_tags.contains_key(tag);
+        g.canary_tags.insert(tag.to_string(), source.to_string());
+        if is_new {
+            g.canary_tag_order.push_back(tag.to_string());
+            let cap = g.max_sessions;
+            while g.canary_tags.len() > cap {
+                let Some(old) = g.canary_tag_order.pop_front() else {
+                    break;
+                };
+                g.canary_tags.remove(&old);
+            }
+        }
+    }
+    pub fn resolve_canary_tag(&self, cred_src: &str) -> Option<String> {
+        let tag = cred_src.strip_prefix("shield_hmac:")?;
+        is_lower_hex(tag, 8)
+            .then(|| self.lock().canary_tags.get(tag).cloned())
+            .flatten()
+    }
 
-        if mode == ShieldMode::Observe {
-            if let Some(w) = inner.budgets.get_mut(source) {
+    pub fn consume_budget(&self, source: &str, now: u64) -> BudgetDecision {
+        let mut g = self.lock();
+        if g.mode == ShieldMode::Observe {
+            if let Some(w) = g.budgets.get_mut(source) {
                 w.throttled = false;
             }
-            if let Some(ref tr) = self.trace {
+            if let Some(tr) = &self.trace {
                 tr.record_action("ConsumeBudget", json!({}));
             }
             return BudgetDecision::Allowed;
         }
-
-        let entry = inner
-            .budgets
-            .entry(source.to_string())
-            .or_insert(BudgetWindow {
+        let (max_rpm, max_budgets) = (g.rpm_budget, g.max_sessions.max(4096));
+        if !g.budgets.contains_key(source) {
+            if g.budgets.len() >= max_budgets {
+                g.budgets
+                    .retain(|_, w| now.saturating_sub(w.window_start_secs) < 60);
+                while g.budgets.len() >= max_budgets {
+                    let Some(old) = g.budget_order.pop_front() else {
+                        break;
+                    };
+                    g.budgets.remove(&old);
+                }
+            }
+            g.budgets.insert(
+                source.to_string(),
+                BudgetWindow {
+                    window_start_secs: now,
+                    count: 0,
+                    throttled: false,
+                },
+            );
+            g.budget_order.push_back(source.to_string());
+        }
+        let e = g.budgets.get_mut(source).expect("budget inserted");
+        if now.saturating_sub(e.window_start_secs) >= 60 {
+            *e = BudgetWindow {
                 window_start_secs: now,
                 count: 0,
                 throttled: false,
-            });
-        if now.saturating_sub(entry.window_start_secs) >= 60 {
-            entry.window_start_secs = now;
-            entry.count = 0;
-            entry.throttled = false;
+            };
         }
-
-        let decision = if entry.count < max_rpm {
-            entry.count += 1;
+        let decision = if e.count < max_rpm {
+            e.count += 1;
             BudgetDecision::Allowed
         } else {
-            entry.throttled = true;
-            let elapsed = now.saturating_sub(entry.window_start_secs);
-            let retry_after = 60u64.saturating_sub(elapsed).max(1);
+            e.throttled = true;
             BudgetDecision::Throttled {
-                retry_after_secs: retry_after,
+                retry_after_secs: 60u64
+                    .saturating_sub(now.saturating_sub(e.window_start_secs))
+                    .max(1),
             }
         };
-
-        if let Some(ref tr) = self.trace {
-            let mut rpm_map: BTreeMap<String, u32> = self
-                .trace_sources
-                .iter()
-                .map(|s| (s.clone(), 0))
-                .collect();
-            let mut thr_map: BTreeMap<String, bool> = self
+        if let Some(tr) = &self.trace {
+            let mut rpm: BTreeMap<String, u32> =
+                self.trace_sources.iter().map(|s| (s.clone(), 0)).collect();
+            let mut thr: BTreeMap<String, bool> = self
                 .trace_sources
                 .iter()
                 .map(|s| (s.clone(), false))
                 .collect();
-            for (k, v) in &inner.budgets {
-                rpm_map.insert(k.clone(), v.count);
-                thr_map.insert(k.clone(), v.throttled);
+            for (k, v) in &g.budgets {
+                rpm.insert(k.clone(), v.count);
+                thr.insert(k.clone(), v.throttled);
             }
             tr.record_action(
                 "ConsumeBudget",
-                json!({
-                    "rpmCount": rpm_map,
-                    "throttled": thr_map,
-                }),
+                json!({ "rpmCount": rpm, "throttled": thr }),
             );
         }
-
         decision
     }
 
-    /// Explicitly reset all RPM budget windows (used on window expiry / tests).
     pub fn reset_budget_windows(&self) {
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        let now = now_secs();
-        for w in inner.budgets.values_mut() {
-            w.window_start_secs = now;
-            w.count = 0;
-            w.throttled = false;
+        let (now, mut g) = (now_secs(), self.lock());
+        for w in g.budgets.values_mut() {
+            *w = BudgetWindow {
+                window_start_secs: now,
+                count: 0,
+                throttled: false,
+            };
         }
-        if let Some(ref tr) = self.trace {
+        if let Some(tr) = &self.trace {
             tr.record_action("ResetWindow", json!({}));
         }
     }
 
-    /// Accept an edge/sensor nonce at most once (`EdgeNonceAcceptedAtMostOnce`).
-    /// Persists immediately to `seen_nonces.log` with `sync_all()` under flock
-    /// so restarts and concurrent instances reject replays, compacting expired
-    /// or over-cap entries atomically under the same flock.
     pub fn check_and_record_nonce(&self, nonce: &str) -> Result<bool, StoreError> {
         self.check_and_record_nonce_at(nonce, now_secs())
     }
-
-    /// Timestamp-parameterized variant of `check_and_record_nonce` for deterministic testing.
     pub fn check_and_record_nonce_at(&self, nonce: &str, now: u64) -> Result<bool, StoreError> {
-        let trimmed = nonce.trim();
-        if trimmed.is_empty()
-            || trimmed.len() > 128
-            || trimmed.chars().any(char::is_whitespace)
-        {
+        let t = nonce.trim();
+        if !valid_nonce(t) {
             return Ok(false);
         }
-        let _lock = FlockGuard::acquire(&self.state_dir)?;
-        let nonce_path = self.nonces_path();
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-
-        // Reload any nonces written by another process under flock
-        let mut reloaded_lines = 0usize;
-        if nonce_path.exists()
-            && let Ok(f) = File::open(&nonce_path)
-        {
-            for line in BufReader::new(f).lines().map_while(Result::ok) {
-                let mut parts = line.split_whitespace();
-                let Some(n) = parts.next() else {
-                    continue;
-                };
-                reloaded_lines += 1;
-                let ts = parts
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(now);
-                inner.seen_nonces_mem.insert(n.to_string());
-                inner.seen_nonces_disk.insert(n.to_string());
-                inner
-                    .nonce_timestamps
-                    .entry(n.to_string())
-                    .and_modify(|existing| *existing = (*existing).max(ts))
-                    .or_insert(ts);
-            }
-        }
-        inner.nonce_disk_lines = inner.nonce_disk_lines.max(reloaded_lines);
-
-        if inner.seen_nonces_mem.contains(trimmed) {
-            return Ok(false);
-        }
-
-        let mut f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&nonce_path)?;
-        writeln!(f, "{trimmed} {now}")?;
-        f.sync_all()?;
-
-        inner.seen_nonces_mem.insert(trimmed.to_string());
-        inner.seen_nonces_disk.insert(trimmed.to_string());
-        inner.nonce_timestamps.insert(trimmed.to_string(), now);
-        inner.nonce_disk_lines += 1;
-        let cnt = inner.nonce_accepts.entry(trimmed.to_string()).or_insert(0);
-        *cnt += 1;
-
-        if inner.nonce_disk_lines > inner.nonce_max_entries {
-            Self::prune_nonces_locked(&mut inner, now);
-            let _ = Self::rewrite_nonces_compacted(&nonce_path, &inner.nonce_timestamps);
-            inner.nonce_disk_lines = inner.nonce_timestamps.len();
-        }
-
-        if let Some(ref tr) = self.trace {
-            let mut mem_sorted: Vec<&String> = inner.seen_nonces_mem.iter().collect();
-            mem_sorted.sort();
-            let mut disk_sorted: Vec<&String> = inner.seen_nonces_disk.iter().collect();
-            disk_sorted.sort();
+        let ret = self.lock().nonce_retention_secs;
+        let ok = self
+            .edge_nonces
+            .record(t, (now as i64).saturating_add(ret as i64), now as i64)?;
+        if ok && let Some(tr) = &self.trace {
+            let mut g = self.lock();
+            g.trace_nonces.insert(t.to_string());
+            let sorted: Vec<&String> = g.trace_nonces.iter().collect();
             tr.record_action(
                 "AcceptNonce",
-                json!({
-                    "seenNoncesMem": mem_sorted,
-                    "seenNoncesDisk": disk_sorted,
-                }),
+                json!({ "seenNoncesMem": sorted, "seenNoncesDisk": sorted }),
             );
         }
-        Ok(true)
+        Ok(ok)
     }
-
-    fn prune_nonces_locked(inner: &mut StoreInner, now: u64) {
-        let retention = inner.nonce_retention_secs;
-        let max_entries = inner.nonce_max_entries;
-        inner
-            .nonce_timestamps
-            .retain(|_, ts| now.saturating_sub(*ts) <= retention);
-        if inner.nonce_timestamps.len() > max_entries {
-            let mut ordered: Vec<(String, u64)> = inner
-                .nonce_timestamps
-                .iter()
-                .map(|(k, v)| (k.clone(), *v))
-                .collect();
-            ordered.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-            let drop_count = ordered.len() - max_entries;
-            for (old_k, _) in ordered.into_iter().take(drop_count) {
-                inner.nonce_timestamps.remove(&old_k);
-            }
-        }
-        let retained: HashSet<String> = inner.nonce_timestamps.keys().cloned().collect();
-        inner.seen_nonces_mem.retain(|k| retained.contains(k));
-        inner.seen_nonces_disk.retain(|k| retained.contains(k));
-    }
-
-    /// Explicitly compact `seen_nonces.log` under flock at timestamp `now`,
-    /// pruning entries past retention or above the cap while preserving active
-    /// replay defense. Returns the count of retained nonces.
     pub fn compact_nonces_at(&self, now: u64) -> Result<usize, StoreError> {
-        let _lock = FlockGuard::acquire(&self.state_dir)?;
-        let nonce_path = self.nonces_path();
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        Self::prune_nonces_locked(&mut inner, now);
-        Self::rewrite_nonces_compacted(&nonce_path, &inner.nonce_timestamps)?;
-        inner.nonce_disk_lines = inner.nonce_timestamps.len();
-        Ok(inner.nonce_timestamps.len())
+        Ok(self.edge_nonces.compact(now as i64)?)
+    }
+    pub fn check_and_record_beacon_nonce(&self, nonce: &str) -> bool {
+        self.check_and_record_beacon_nonce_at(nonce, now_secs())
     }
 
-    /// Append a structured telemetry line to `shield_events.jsonl` with bounded rotation.
-    pub fn append_event(&self, event: &ShieldEvent) -> io::Result<()> {
-        let path = self.events_path();
-        let line = serde_json::to_string(event)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        append_jsonl_default(&path, &line)
-    }
-
-    /// Read the most recent `limit` JSONL events from `shield_events.jsonl`.
-    pub fn read_recent_events(&self, limit: usize) -> io::Result<Vec<Value>> {
-        let path = self.events_path();
-        if !path.exists() {
-            return Ok(Vec::new());
+    pub fn check_and_record_beacon_nonce_at(&self, nonce: &str, now: u64) -> bool {
+        let t = nonce.trim();
+        if !valid_nonce(t) {
+            return false;
         }
-        let f = File::open(&path)?;
-        let mut all = Vec::new();
-        for line in BufReader::new(f).lines().map_while(Result::ok) {
-            if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                all.push(v);
+        let mut g = self.lock();
+        let ret = g.nonce_retention_secs;
+        while g.beacon_order.front().is_some_and(|(e, _)| *e < now) {
+            if let Some((e, k)) = g.beacon_order.pop_front()
+                && g.beacon_nonces.get(&k) == Some(&e)
+            {
+                g.beacon_nonces.remove(&k);
             }
         }
-        if all.len() > limit {
-            Ok(all.split_off(all.len() - limit))
-        } else {
-            Ok(all)
+        if g.beacon_nonces.get(t).is_some_and(|&exp| exp >= now) {
+            return false;
         }
+        let (exp, key): (u64, Box<str>) = (now.saturating_add(ret), t.into());
+        g.beacon_nonces.insert(key.clone(), exp);
+        g.beacon_order.push_back((exp, key));
+        while g.beacon_nonces.len() > DEFAULT_MAX_BEACON_NONCES {
+            let Some((e, k)) = g.beacon_order.pop_front() else {
+                break;
+            };
+            if g.beacon_nonces.get(&k) == Some(&e) {
+                g.beacon_nonces.remove(&k);
+            }
+        }
+        true
+    }
+
+    pub fn check_and_record_bridge_nonce(
+        &self,
+        nonce: &str,
+        expiry: i64,
+        now: i64,
+    ) -> Result<bool, StoreError> {
+        if !is_lower_hex(nonce, 32) {
+            return Ok(false);
+        }
+        Ok(self.bridge_nonces.record(nonce, expiry, now)?)
+    }
+    pub fn append_event(&self, event: &ShieldEvent) -> io::Result<()> {
+        append_jsonl_value(&self.events_path(), event)
+    }
+    pub fn read_recent_events(&self, limit: usize) -> io::Result<Vec<Value>> {
+        read_jsonl_tail_file(&self.events_path(), limit)
     }
 }
 
@@ -852,19 +716,16 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = DecoySessionStore::load(dir.path(), 2, 2).unwrap();
         store.set_mode(ShieldMode::Enforce).unwrap();
-
         store.admit_trapped_session("s1");
         store.admit_trapped_session("s2");
         assert_eq!(store.session_count(), 2);
-
-        // Third source evicts oldest ("s1") so cardinality never exceeds max_sessions
         store.admit_trapped_session("s3");
         assert_eq!(store.session_count(), 2);
-        assert!(store.get_session("s1").is_none());
-        assert!(store.get_session("s2").is_some());
-        assert!(store.get_session("s3").is_some());
-
-        // Per-source RPM budget
+        assert!(
+            store.get_session("s1").is_none()
+                && store.get_session("s2").is_some()
+                && store.get_session("s3").is_some()
+        );
         let now = now_secs();
         assert_eq!(store.consume_budget("s2", now), BudgetDecision::Allowed);
         assert_eq!(store.consume_budget("s2", now), BudgetDecision::Allowed);
@@ -872,14 +733,15 @@ mod tests {
             store.consume_budget("s2", now),
             BudgetDecision::Throttled { .. }
         ));
-
-        // Nonce replay defense persists across restart
-        assert!(store.check_and_record_nonce("nonce-abc").unwrap());
-        assert!(!store.check_and_record_nonce("nonce-abc").unwrap());
-
+        assert!(
+            store.check_and_record_nonce("nonce-abc").unwrap()
+                && !store.check_and_record_nonce("nonce-abc").unwrap()
+        );
         let reloaded = DecoySessionStore::load(dir.path(), 2, 2).unwrap();
-        assert!(!reloaded.check_and_record_nonce("nonce-abc").unwrap());
-        assert!(reloaded.check_and_record_nonce("nonce-def").unwrap());
+        assert!(
+            !reloaded.check_and_record_nonce("nonce-abc").unwrap()
+                && reloaded.check_and_record_nonce("nonce-def").unwrap()
+        );
     }
 
     #[test]
@@ -888,28 +750,60 @@ mod tests {
         let store = DecoySessionStore::load(dir.path(), 4, 10)
             .unwrap()
             .with_nonce_limits(120, 3);
-
         let t0 = now_secs();
-        assert!(store.check_and_record_nonce_at("n1", t0 - 200).unwrap());
-        assert!(store.check_and_record_nonce_at("n2", t0 - 150).unwrap());
-        assert!(store.check_and_record_nonce_at("n3", t0 - 10).unwrap());
-        // Fourth insert exceeds cap=3 and compacts at t0, pruning expired n1/n2 while keeping n3 and n4
-        assert!(store.check_and_record_nonce_at("n4", t0).unwrap());
-
-        let disk_lines: Vec<String> = fs::read_to_string(store.nonces_path())
+        for (n, ts) in [
+            ("n1", t0 - 200),
+            ("n2", t0 - 150),
+            ("n3", t0 - 10),
+            ("n4", t0),
+        ] {
+            assert!(store.check_and_record_nonce_at(n, ts).unwrap());
+        }
+        let lines: Vec<String> = fs::read_to_string(store.nonces_path())
             .unwrap()
             .lines()
             .map(String::from)
             .collect();
-        assert_eq!(disk_lines.len(), 2, "only active nonces n3 and n4 should remain");
-
-        // Active nonces n3 and n4 MUST still reject replays before and after restart
-        assert!(!store.check_and_record_nonce_at("n3", t0 + 1).unwrap());
-        assert!(!store.check_and_record_nonce_at("n4", t0 + 1).unwrap());
-
+        assert_eq!(lines.len(), 2);
+        assert!(
+            !store.check_and_record_nonce_at("n3", t0 + 1).unwrap()
+                && !store.check_and_record_nonce_at("n4", t0 + 1).unwrap()
+        );
         let reloaded = DecoySessionStore::load(dir.path(), 4, 10).unwrap();
-        assert!(!reloaded.check_and_record_nonce("n3").unwrap());
-        assert!(!reloaded.check_and_record_nonce("n4").unwrap());
-        assert!(reloaded.check_and_record_nonce("n5").unwrap());
+        assert!(
+            !reloaded.check_and_record_nonce("n3").unwrap()
+                && !reloaded.check_and_record_nonce("n4").unwrap()
+                && reloaded.check_and_record_nonce("n5").unwrap()
+        );
+    }
+
+    #[test]
+    fn beacon_flood_never_evicts_edge_nonce_edge_nonce_accepted_at_most_once() {
+        let dir = tempdir().unwrap();
+        let store = DecoySessionStore::load(dir.path(), 4, 60)
+            .unwrap()
+            .with_nonce_limits(120, 4);
+        let t0 = now_secs();
+        assert!(store.check_and_record_nonce_at("edge:live-1", t0).unwrap());
+        for i in 0..20_000u32 {
+            assert!(store.check_and_record_beacon_nonce_at(&format!("b-{i}"), t0 + 1));
+        }
+        assert!(
+            !store
+                .check_and_record_nonce_at("edge:live-1", t0 + 2)
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn budgets_map_is_bounded_under_unique_source_flood() {
+        let dir = tempdir().unwrap();
+        let store = DecoySessionStore::load(dir.path(), 8, 60).unwrap();
+        store.set_mode(ShieldMode::Enforce).unwrap();
+        let t0 = now_secs();
+        for i in 0..5_000u32 {
+            let _ = store.consume_budget(&format!("198.18.{}.{}", i / 256, i % 256), t0);
+        }
+        assert!(store.inner.lock().unwrap().budgets.len() <= 4096);
     }
 }

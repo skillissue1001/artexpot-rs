@@ -1,69 +1,53 @@
-//! Lab-only canary gate matching upstream `c2/render.py` (`GATE` and `client_gate_expected`)
-//! plus task/result identifier validation (`ID_RX`).
+//! Lab-only canary gate matching upstream `c2/render.py` plus task/session ID validators.
 
 use crate::crypto::sha256;
 
-pub const GATE_PATTERN: &str = r"artexcanary-i[0-9]-[0-9a-f]{8}|selftest-[A-Za-z0-9-]+";
+pub const GATE_PATTERN: &str = r"^(?:artexcanary-i[0-9]-[0-9a-f]{8}|selftest-(?=[A-Za-z0-9-]{1,119}$)-*[A-Za-z0-9][A-Za-z0-9-]*)$";
 const PREFIX_ARTEX: &[u8] = b"artexcanary-i";
 const PREFIX_SELFTEST: &[u8] = b"selftest-";
 
-/// Validate a canary against both the server gate pattern and client restrictions:
-/// - `artexcanary-i<digit>-<8 lowercase hex>` (exact length 23)
-/// - `selftest-<1..=119 ASCII alnum or '-'>`, not consisting solely of `'-'` (total <= 128 bytes)
+fn artex_suffix_ok(s: &[u8]) -> bool {
+    s.len() == 10
+        && s[0].is_ascii_digit()
+        && s[1] == b'-'
+        && s[2..]
+            .iter()
+            .all(|&x| matches!(x, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn selftest_suffix_ok(s: &[u8]) -> bool {
+    !s.is_empty()
+        && s.len() <= 119
+        && s.iter().all(|&x| x.is_ascii_alphanumeric() || x == b'-')
+        && s.iter().any(u8::is_ascii_alphanumeric)
+}
+
 pub fn is_valid_canary(c: &str) -> bool {
     let b = c.as_bytes();
-    if b.len() == 23 && b.starts_with(PREFIX_ARTEX) {
-        return b[13].is_ascii_digit()
-            && b[14] == b'-'
-            && b[15..]
-                .iter()
-                .all(|&x| matches!(x, b'0'..=b'9' | b'a'..=b'f'));
-    }
-    if b.len() > PREFIX_SELFTEST.len() && b.len() <= 128 && b.starts_with(PREFIX_SELFTEST) {
-        let suffix = &b[PREFIX_SELFTEST.len()..];
-        let valid_chars = suffix
-            .iter()
-            .all(|&x| x.is_ascii_alphanumeric() || x == b'-');
-        let has_alnum = suffix.iter().any(|&x| x.is_ascii_alphanumeric());
-        return valid_chars && has_alnum;
-    }
-    false
+    (b.len() == 23 && b.starts_with(PREFIX_ARTEX) && artex_suffix_ok(&b[13..]))
+        || (b.starts_with(PREFIX_SELFTEST) && selftest_suffix_ok(&b[PREFIX_SELFTEST.len()..]))
 }
 
-/// Hash-prefix equivalent gate (mirrors upstream `gate_ok` in `c2/render.py`).
 pub fn is_valid_canary_hashed(c: &str) -> bool {
     let b = c.as_bytes();
-    let h_artex = sha256(&[PREFIX_ARTEX]);
-    let h_self = sha256(&[PREFIX_SELFTEST]);
-
-    if b.len() == 23 && sha256(&[&b[..13]])[..8] == h_artex[..8] {
-        return b[13].is_ascii_digit()
-            && b[14] == b'-'
-            && b[15..]
-                .iter()
-                .all(|&x| matches!(x, b'0'..=b'9' | b'a'..=b'f'));
-    }
-    if b.len() > 9 && b.len() <= 128 && sha256(&[&b[..9]])[..8] == h_self[..8] {
-        let suffix = &b[9..];
-        let valid_chars = suffix
-            .iter()
-            .all(|&x| x.is_ascii_alphanumeric() || x == b'-');
-        let has_alnum = suffix.iter().any(|&x| x.is_ascii_alphanumeric());
-        return valid_chars && has_alnum;
-    }
-    false
+    (b.len() == 23
+        && sha256(&[&b[..13]])[..8] == sha256(&[PREFIX_ARTEX])[..8]
+        && artex_suffix_ok(&b[13..]))
+        || (b.len() > 9
+            && sha256(&[&b[..9]])[..8] == sha256(&[PREFIX_SELFTEST])[..8]
+            && selftest_suffix_ok(&b[9..]))
 }
 
-/// Validate a task/result identifier (`[A-Za-z0-9_.-]{1,64}`).
 pub fn is_valid_id(id: &str) -> bool {
     let b = id.as_bytes();
     !b.is_empty()
         && b.len() <= 64
+        && b[0] != b'.'
+        && !id.contains("..")
         && b.iter()
             .all(|&x| x.is_ascii_alphanumeric() || matches!(x, b'_' | b'.' | b'-'))
 }
 
-/// Validate a 16-byte session identifier encoded as strictly 32 lowercase hex chars.
 pub fn is_valid_sid(sid_hex: &str) -> bool {
     let b = sid_hex.as_bytes();
     b.len() == 32 && b.iter().all(|&x| matches!(x, b'0'..=b'9' | b'a'..=b'f'))
@@ -114,13 +98,18 @@ mod tests {
             assert!(!is_valid_canary(c), "expected invalid: {c}");
             assert!(!is_valid_canary_hashed(c), "expected hashed invalid: {c}");
         }
+        assert!(GATE_PATTERN.starts_with('^') && GATE_PATTERN.ends_with('$'));
     }
 
     #[test]
-    fn id_validation() {
+    fn id_validation_rejects_dots_and_traversal() {
         assert!(is_valid_id("t123456-abcdef"));
         assert!(is_valid_id("probe_1.json"));
         assert!(!is_valid_id(""));
+        assert!(!is_valid_id(".t1"));
+        assert!(!is_valid_id(".hidden"));
+        assert!(!is_valid_id("a..b"));
+        assert!(!is_valid_id(".."));
         assert!(!is_valid_id("../etc/passwd"));
         assert!(!is_valid_id(&"a".repeat(65)));
     }

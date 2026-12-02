@@ -1,8 +1,4 @@
 //! Structured JSONL trace recorder compatible with `everystate conform`.
-//!
-//! When enabled, each state transition emits a single JSON line:
-//! `{"ts": <epoch_ms>, "action": "<SpecAction>", "state": { ... }}`
-//! so integration tests can verify live Rust executions against the TLA+ specs.
 
 use serde_json::{Value, json};
 use std::fs::{File, OpenOptions};
@@ -31,24 +27,22 @@ impl TraceRecorder {
         })
     }
 
-    /// Record an initial state observation (action omitted).
     pub fn record_init(&self, state: Value) {
-        self.write_entry(json!({
-            "ts": epoch_ms(),
-            "state": state,
-        }));
+        self.record(None, state);
     }
-
-    /// Record a named action transition with post-step state variables.
     pub fn record_action(&self, action: &str, state: Value) {
-        self.write_entry(json!({
-            "ts": epoch_ms(),
-            "action": action,
-            "state": state,
-        }));
+        self.record(Some(action), state);
     }
 
-    fn write_entry(&self, entry: Value) {
+    fn record(&self, action: Option<&str>, state: Value) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let entry = match action {
+            Some(a) => json!({ "ts": ts, "action": a, "state": state }),
+            None => json!({ "ts": ts, "state": state }),
+        };
         if let Ok(mut guard) = self.file.lock()
             && let Ok(line) = serde_json::to_string(&entry)
         {
@@ -56,11 +50,4 @@ impl TraceRecorder {
             let _ = guard.flush();
         }
     }
-}
-
-fn epoch_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
 }

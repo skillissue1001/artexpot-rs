@@ -440,6 +440,26 @@ fn cli_end_to_end_smoke_test() {
     assert!(out.contains("RSA-2048"));
     assert!(state.join("keys/c2_priv.pem").exists());
     assert!(state.join("pub.json").exists());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(state.join("keys"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(state.join("keys/c2_priv.pem"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
 
     let out = run(&["init", "--path", "/v2/telemetry", "--life", "3600"]);
     assert!(out.contains("dh_pub_fp="));
@@ -493,9 +513,8 @@ async fn live_shield_policy_conforms_to_tla_spec() {
             .unwrap()
             .with_trace(Arc::clone(&recorder)),
     );
-    let store = Arc::new(
-        DecoySessionStore::load(dir.path(), cfg.max_sessions, cfg.rpm_budget).unwrap(),
-    );
+    let store =
+        Arc::new(DecoySessionStore::load(dir.path(), cfg.max_sessions, cfg.rpm_budget).unwrap());
     let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
     let blocks = Arc::new(BlockCoordinator::new(
         dir.path(),
@@ -503,13 +522,8 @@ async fn live_shield_policy_conforms_to_tla_spec() {
         Some(Arc::new(NoopSink)),
         16,
     ));
-    let engine = ShieldEngine::new(
-        Arc::clone(&cfg_mgr),
-        store,
-        blocks,
-        generate_canary_key(),
-    )
-    .with_policy_trace(Arc::clone(&recorder));
+    let engine = ShieldEngine::new(Arc::clone(&cfg_mgr), store, blocks, generate_canary_key())
+        .with_policy_trace(Arc::clone(&recorder));
 
     let hdrs = HeaderMap::new();
 
@@ -689,12 +703,12 @@ async fn live_waf_block_sink_conforms_to_tla_spec() {
         healthy: Arc::clone(&healthy),
     });
     let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
-    let coord = BlockCoordinator::new(dir.path(), local, Some(remote), 2)
-        .with_trace(Arc::clone(&recorder));
+    let coord =
+        BlockCoordinator::new(dir.path(), local, Some(remote), 2).with_trace(Arc::clone(&recorder));
 
     // 1. Block s1 with logical TTL=1 (local + remote write, apiWrites=1)
     let t0 = artexpot_shield::store::now_secs();
-    coord.block_source_at("s1", t0 + 1, 1).await.unwrap();
+    coord.block_source_at("s1", t0 + 60, 1).await.unwrap();
 
     // 2. Remote WAF fails -> fail-open check returns false (AdapterCheck)
     healthy.store(false, Ordering::SeqCst);
@@ -702,7 +716,7 @@ async fn live_waf_block_sink_conforms_to_tla_spec() {
     assert!(!coord.check_source_fail_open("s1"));
 
     // 3. Tick advances clock past TTL -> s1 expires locally and is journaled in pendingDeletes
-    coord.reconcile_tick(t0 + 2).await.unwrap();
+    coord.reconcile_tick(t0 + 60).await.unwrap();
 
     // 4. WAF recovers -> WafRecover reconciles pendingDeletes in 1 batched API write
     healthy.store(true, Ordering::SeqCst);
@@ -710,8 +724,8 @@ async fn live_waf_block_sink_conforms_to_tla_spec() {
     assert_eq!(reconciled, 1);
 
     // 5. Advance tick to open a fresh API write window, then Block s2 -> PauseShield -> ResumeShield
-    coord.reconcile_tick(t0 + 3).await.unwrap();
-    coord.block_source_at("s2", t0 + 4, 1).await.unwrap();
+    coord.reconcile_tick(t0 + 120).await.unwrap();
+    coord.block_source_at("s2", t0 + 180, 1).await.unwrap();
     let cleared = coord.pause_shield().await.unwrap();
     assert!(cleared >= 1);
     coord.resume_shield();
@@ -735,7 +749,11 @@ async fn live_shield_and_s3_cross_protocol_loopback_e2e() {
     let s3_root = dir.path().join("s3-buckets");
     let s3_log = dir.path().join("s3-state/s3_access.jsonl");
     std::fs::create_dir_all(s3_root.join("backups/2026")).unwrap();
-    std::fs::write(s3_root.join("backups/2026/manifest.txt"), b"decoy-s3-object").unwrap();
+    std::fs::write(
+        s3_root.join("backups/2026/manifest.txt"),
+        b"decoy-s3-object",
+    )
+    .unwrap();
 
     let ctl = env!("CARGO_BIN_EXE_artexpot-ctl");
     let run_ctl = |args: &[&str]| {
@@ -767,16 +785,20 @@ async fn live_shield_and_s3_cross_protocol_loopback_e2e() {
     assert!(preview_env.contains("DecoyProbe"));
     let preview_bot = run_ctl(&["shield", "preview-route", "/.env", "--verified-bot"]);
     assert!(preview_bot.contains("VerifiedBot"));
-    let snippet_out = run_ctl(&["shield", "snippet", "--origin", "https://edge.example.invalid"]);
+    let snippet_out = run_ctl(&[
+        "shield",
+        "snippet",
+        "--origin",
+        "https://edge.example.invalid",
+    ]);
     assert!(snippet_out.contains("sha384-"));
 
     // 3. Boot live artexpot-shield + artexpot-s3 on loopback sharing ONLY s3_canary.key
     let canary_key = artexpot_shield::canary::load_canary_key_file(&canary_key_path).unwrap();
     let cfg = ShieldConfig::from_file(&shield_state.join("shield.json")).unwrap();
     let cfg_mgr = Arc::new(ConfigManager::new(cfg.clone()).unwrap());
-    let store = Arc::new(
-        DecoySessionStore::load(&shield_state, cfg.max_sessions, cfg.rpm_budget).unwrap(),
-    );
+    let store =
+        Arc::new(DecoySessionStore::load(&shield_state, cfg.max_sessions, cfg.rpm_budget).unwrap());
     let local = Arc::new(LocalBlockSink::load(&shield_state, 0).unwrap());
     let blocks = Arc::new(BlockCoordinator::new(&shield_state, local, None, 30));
     let engine = Arc::new(ShieldEngine::new(cfg_mgr, store, blocks, canary_key));
@@ -798,7 +820,9 @@ async fn live_shield_and_s3_cross_protocol_loopback_e2e() {
         mtime_secs: DEFAULT_MTIME_SECS,
         log_path: Some(s3_log.clone()),
         shield_canary_key: Some(canary_key),
-        shield_notify_url: Some(format!("http://{shield_addr}/internal/shield/s3-canary-hit")),
+        shield_notify_url: Some(format!(
+            "http://{shield_addr}/internal/shield/s3-canary-hit"
+        )),
     });
     let s3_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let s3_addr = s3_listener.local_addr().unwrap();
@@ -863,6 +887,25 @@ async fn live_shield_and_s3_cross_protocol_loopback_e2e() {
         Some(expected_src.as_str())
     );
 
+    // Step 6's async signed bridge hit escalates 203.0.113.55 via cred_src tag->source binding
+    let mut step6_escalated = false;
+    for _ in 0..20 {
+        let chk = http_roundtrip(
+            shield_addr,
+            "GET /internal/shield/check HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.55\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        if chk.starts_with("HTTP/1.1 403 Forbidden") {
+            step6_escalated = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    }
+    assert!(
+        step6_escalated,
+        "step 6 artexpot-s3 canary hit must escalate 203.0.113.55 to 403 via cred_src binding"
+    );
+
     // 7. Attacker follows journeyPrefix lead -> triggers bounded 403 block on ext_authz & ingress
     let journey_req = format!(
         "GET {}backup-index HTTP/1.1\r\nHost: localhost\r\nX-Forwarded-For: 203.0.113.55\r\nConnection: close\r\n\r\n",
@@ -908,6 +951,29 @@ async fn live_shield_and_s3_cross_protocol_loopback_e2e() {
     assert!(
         unsigned_bridge.starts_with("HTTP/1.1 401 Unauthorized"),
         "unsigned s3-canary-hit must be rejected with 401, got: {unsigned_bridge}"
+    );
+
+    // Re-sending a captured signed bridge request with the same nonce must return 401 (INV-SHIELD-04)
+    let replay_ts = artexpot_shield::store::now_secs() as i64;
+    let replay_body = r#"{"source":"127.0.0.1","cred_src":"shield_hmac:00000000","nonce":"00112233445566778899aabbccddeeff"}"#;
+    let replay_sig = artexpot_shield::canary::sign_s3_bridge_request(
+        &canary_key,
+        replay_ts,
+        replay_body.as_bytes(),
+    );
+    let replay_req = format!(
+        "POST /internal/shield/s3-canary-hit HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nX-Shield-S3-Timestamp: {replay_ts}\r\nX-Shield-S3-Signature: {replay_sig}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{replay_body}",
+        replay_body.len()
+    );
+    let first_bridge = http_roundtrip(shield_addr, &replay_req).await;
+    assert!(
+        first_bridge.starts_with("HTTP/1.1 200 OK") && first_bridge.contains("\"escalated\":false"),
+        "unmatched signed bridge request must return 200 escalated:false, got: {first_bridge}"
+    );
+    let replayed_bridge = http_roundtrip(shield_addr, &replay_req).await;
+    assert!(
+        replayed_bridge.starts_with("HTTP/1.1 401 Unauthorized"),
+        "replayed signed bridge request must return 401, got: {replayed_bridge}"
     );
 
     // Trap direct loopback peer 127.0.0.1 (no X-Forwarded-For) so peer_ip matches artexpot-s3 TCP peer
@@ -957,10 +1023,13 @@ async fn live_shield_and_s3_cross_protocol_loopback_e2e() {
         "GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
     )
     .await;
-    assert!(metrics_resp.starts_with("HTTP/1.1 200 OK"), "got: {metrics_resp}");
     assert!(
-        metrics_resp.contains("artexpot_shield_s3_canary_escalations_total 1"),
-        "expected s3_canary_escalations_total=1 in /metrics, got:\n{metrics_resp}"
+        metrics_resp.starts_with("HTTP/1.1 200 OK"),
+        "got: {metrics_resp}"
+    );
+    assert!(
+        metrics_resp.contains("artexpot_shield_s3_canary_escalations_total 2"),
+        "expected s3_canary_escalations_total=2 in /metrics, got:\n{metrics_resp}"
     );
 
     // 10. CLI status, activity, selftest all pass

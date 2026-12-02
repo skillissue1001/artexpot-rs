@@ -1,26 +1,25 @@
-//! Core `ShieldEngine` combining `ConfigManager`, `RouteClassifier`,
-//! `DecoySessionStore`, `SensorAssets`, `DecoyMaze`, and `BlockCoordinator`.
-//!
-//! Enforces every invariant in `specs/ShieldPolicy.tla` and emits production
-//! trace transitions directly when `policy_trace` is attached.
+//! Core `ShieldEngine` combining `ConfigManager`, `RouteClassifier`, `DecoySessionStore`,
+//! `SensorAssets`, `DecoyMaze`, and `BlockCoordinator` (`specs/ShieldPolicy.tla`).
 
 use crate::canary::CANARY_KEY_BYTES;
 use crate::classifier::{RealRouteReason, RouteClassifier, RouteDecision};
-use crate::config::{ConfigError, ConfigManager, ShieldConfig, ShieldMode};
+use crate::config::{CompiledShieldConfig, ConfigError, ConfigManager, ShieldConfig, ShieldMode};
 use crate::maze::DecoyMaze;
-use crate::sensor::SensorAssets;
 use crate::sink::{BlockCoordinator, SinkError};
 use crate::store::{BudgetDecision, DecoySessionStore, ShieldEvent, SourceTrapState, now_secs};
-use artexpot_proto::state::format_utc_rfc3339_now;
+use artexpot_proto::crypto::ct_eq_hash;
+use artexpot_proto::state::{file_stamp, format_utc_rfc3339_now};
 use artexpot_proto::trace::TraceRecorder;
 use http::{HeaderMap, Method, StatusCode};
 use serde_json::json;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime};
-use subtle::ConstantTimeEq;
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+static REQ_SEED: LazyLock<u32> = LazyLock::new(rand::random);
+static REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone)]
 pub struct ShieldReply {
@@ -32,6 +31,30 @@ pub struct ShieldReply {
     pub retry_after_secs: Option<u64>,
     pub noindex: bool,
     pub pass_real: bool,
+}
+
+impl ShieldReply {
+    fn new(
+        status: StatusCode,
+        content_type: &'static str,
+        decision: &'static str,
+        body: String,
+        req_id: &str,
+    ) -> Self {
+        Self {
+            status,
+            content_type,
+            body,
+            request_id: req_id.to_string(),
+            decision,
+            retry_after_secs: None,
+            noindex: true,
+            pass_real: false,
+        }
+    }
+    fn plain(status: StatusCode, decision: &'static str, body: String, req_id: &str) -> Self {
+        Self::new(status, "text/plain; charset=utf-8", decision, body, req_id)
+    }
 }
 
 #[derive(Debug, Default)]
@@ -52,49 +75,8 @@ pub struct ShieldMetrics {
 }
 
 impl ShieldMetrics {
-    pub fn record_decision(&self, decision: &str) {
-        match decision {
-            "pass-real" => {
-                self.req_pass_real.fetch_add(1, Ordering::Relaxed);
-            }
-            "watch-sensor" => {
-                self.req_watch_sensor.fetch_add(1, Ordering::Relaxed);
-            }
-            "watch-beacon" => {
-                self.req_watch_beacon.fetch_add(1, Ordering::Relaxed);
-            }
-            "observe-404" => {
-                self.req_observe_404.fetch_add(1, Ordering::Relaxed);
-            }
-            "decoy-200" => {
-                self.req_decoy_200.fetch_add(1, Ordering::Relaxed);
-            }
-            "throttled-429" => {
-                self.req_throttled_429.fetch_add(1, Ordering::Relaxed);
-            }
-            "blocked-403" => {
-                self.req_blocked_403.fetch_add(1, Ordering::Relaxed);
-            }
-            "allow" => {
-                self.req_ext_authz_allow.fetch_add(1, Ordering::Relaxed);
-            }
-            "block" => {
-                self.req_ext_authz_block.fetch_add(1, Ordering::Relaxed);
-            }
-            _ => {}
-        }
-    }
-
-    pub fn render_prometheus(
-        &self,
-        active_sessions: usize,
-        active_blocks: usize,
-        waf_healthy: bool,
-    ) -> String {
-        let mut out = String::with_capacity(1024);
-        out.push_str("# HELP artexpot_shield_requests_total Total shield HTTP requests by decision.\n");
-        out.push_str("# TYPE artexpot_shield_requests_total counter\n");
-        for (label, counter) in [
+    fn decision_counters(&self) -> [(&'static str, &AtomicU64); 9] {
+        [
             ("pass-real", &self.req_pass_real),
             ("watch-sensor", &self.req_watch_sensor),
             ("watch-beacon", &self.req_watch_beacon),
@@ -104,55 +86,58 @@ impl ShieldMetrics {
             ("blocked-403", &self.req_blocked_403),
             ("allow", &self.req_ext_authz_allow),
             ("block", &self.req_ext_authz_block),
-        ] {
-            out.push_str(&format!(
-                "artexpot_shield_requests_total{{decision=\"{label}\"}} {}\n",
-                counter.load(Ordering::Relaxed)
-            ));
+        ]
+    }
+    pub fn record_decision(&self, decision: &str) {
+        if let Some((_, c)) = self
+            .decision_counters()
+            .into_iter()
+            .find(|(k, _)| *k == decision)
+        {
+            c.fetch_add(1, Ordering::Relaxed);
         }
-
-        out.push_str("# HELP artexpot_shield_active_sessions Current active decoy session count.\n");
-        out.push_str("# TYPE artexpot_shield_active_sessions gauge\n");
-        out.push_str(&format!("artexpot_shield_active_sessions {active_sessions}\n"));
-
-        out.push_str("# HELP artexpot_shield_active_blocks Current active bounded block count.\n");
-        out.push_str("# TYPE artexpot_shield_active_blocks gauge\n");
-        out.push_str(&format!("artexpot_shield_active_blocks {active_blocks}\n"));
-
-        out.push_str("# HELP artexpot_shield_config_reloads_total Total shield.json reload attempts by result.\n");
-        out.push_str("# TYPE artexpot_shield_config_reloads_total counter\n");
-        out.push_str(&format!(
-            "artexpot_shield_config_reloads_total{{result=\"ok\"}} {}\n",
-            self.config_reloads_ok.load(Ordering::Relaxed)
-        ));
-        out.push_str(&format!(
-            "artexpot_shield_config_reloads_total{{result=\"rejected\"}} {}\n",
-            self.config_reloads_rejected.load(Ordering::Relaxed)
-        ));
-
-        out.push_str("# HELP artexpot_shield_s3_canary_escalations_total Cross-protocol S3 canary escalations.\n");
-        out.push_str("# TYPE artexpot_shield_s3_canary_escalations_total counter\n");
-        out.push_str(&format!(
-            "artexpot_shield_s3_canary_escalations_total {}\n",
-            self.s3_canary_escalations.load(Ordering::Relaxed)
-        ));
-
-        out.push_str("# HELP artexpot_shield_waf_healthy Whether remote WAF sink is healthy (1=healthy, 0=degraded).\n");
-        out.push_str("# TYPE artexpot_shield_waf_healthy gauge\n");
-        out.push_str(&format!(
-            "artexpot_shield_waf_healthy {}\n",
-            if waf_healthy { 1 } else { 0 }
-        ));
-
-        out.push_str("# HELP artexpot_shield_edge_auth_rejected_total Requests rejected by edge HMAC authentication.\n");
-        out.push_str("# TYPE artexpot_shield_edge_auth_rejected_total counter\n");
-        out.push_str(&format!(
-            "artexpot_shield_edge_auth_rejected_total {}\n",
-            self.edge_auth_rejected.load(Ordering::Relaxed)
-        ));
-
+    }
+    pub fn render_prometheus(
+        &self,
+        active_sessions: usize,
+        active_blocks: usize,
+        waf_healthy: bool,
+    ) -> String {
+        let mut out = String::with_capacity(1024);
+        out.push_str("# HELP artexpot_shield_requests_total Total shield HTTP requests by decision.\n# TYPE artexpot_shield_requests_total counter\n");
+        for (label, c) in self.decision_counters() {
+            let _ = writeln!(
+                out,
+                "artexpot_shield_requests_total{{decision=\"{label}\"}} {}",
+                c.load(Ordering::Relaxed)
+            );
+        }
+        let _ = writeln!(
+            out,
+            "# HELP artexpot_shield_active_sessions Current active decoy session count.\n# TYPE artexpot_shield_active_sessions gauge\nartexpot_shield_active_sessions {active_sessions}\n\
+             # HELP artexpot_shield_active_blocks Current active bounded block count.\n# TYPE artexpot_shield_active_blocks gauge\nartexpot_shield_active_blocks {active_blocks}\n\
+             # HELP artexpot_shield_config_reloads_total Total shield.json reload attempts by result.\n# TYPE artexpot_shield_config_reloads_total counter\n\
+             artexpot_shield_config_reloads_total{{result=\"ok\"}} {}\nartexpot_shield_config_reloads_total{{result=\"rejected\"}} {}\n\
+             # HELP artexpot_shield_s3_canary_escalations_total Cross-protocol S3 canary escalations.\n# TYPE artexpot_shield_s3_canary_escalations_total counter\nartexpot_shield_s3_canary_escalations_total {}\n\
+             # HELP artexpot_shield_waf_healthy Whether remote WAF sink is healthy (1=healthy, 0=degraded).\n# TYPE artexpot_shield_waf_healthy gauge\nartexpot_shield_waf_healthy {}\n\
+             # HELP artexpot_shield_edge_auth_rejected_total Requests rejected by edge HMAC authentication.\n# TYPE artexpot_shield_edge_auth_rejected_total counter\nartexpot_shield_edge_auth_rejected_total {}",
+            self.config_reloads_ok.load(Ordering::Relaxed),
+            self.config_reloads_rejected.load(Ordering::Relaxed),
+            self.s3_canary_escalations.load(Ordering::Relaxed),
+            u8::from(waf_healthy),
+            self.edge_auth_rejected.load(Ordering::Relaxed),
+        );
         out
     }
+}
+
+#[derive(Clone, Copy)]
+struct ReqCtx<'a> {
+    cfg: &'a ShieldConfig,
+    method: &'a str,
+    path: &'a str,
+    source: &'a str,
+    req_id: &'a str,
 }
 
 pub struct ShieldEngine {
@@ -188,6 +173,7 @@ impl ShieldEngine {
         blocks: Arc<BlockCoordinator>,
         canary_key: [u8; CANARY_KEY_BYTES],
     ) -> Self {
+        blocks.set_mode(config.snapshot().config.mode);
         Self {
             config,
             store,
@@ -198,171 +184,157 @@ impl ShieldEngine {
             policy_trace: None,
         }
     }
-
     pub fn with_internal_token(mut self, token: Option<String>) -> Self {
         self.internal_token = token.filter(|t| !t.trim().is_empty());
         self
     }
-
     pub fn with_policy_trace(mut self, trace: Arc<TraceRecorder>) -> Self {
         self.policy_trace = Some(trace);
         self
     }
-
     pub fn metrics(&self) -> &Arc<ShieldMetrics> {
         &self.metrics
     }
-
     pub fn has_internal_token(&self) -> bool {
         self.internal_token.is_some()
     }
-
-    /// Constant-time verification of an internal bearer token (`Authorization: Bearer <tok>`).
-    pub fn verify_internal_token(&self, bearer_token: Option<&str>) -> bool {
-        let Some(expected) = self.internal_token.as_deref() else {
-            return false;
-        };
-        let Some(given) = bearer_token else {
-            return false;
-        };
-        if given.len() != expected.len() {
-            return false;
-        }
-        bool::from(given.as_bytes().ct_eq(expected.as_bytes()))
-    }
-
-    pub fn render_prometheus_metrics(&self) -> String {
-        let active_sessions = self.store.session_count();
-        let active_blocks = self.blocks.local().active_blocks(now_secs()).len();
-        let waf_healthy = self.blocks.waf_healthy();
-        self.metrics
-            .render_prometheus(active_sessions, active_blocks, waf_healthy)
-    }
-
     pub fn config_manager(&self) -> &Arc<ConfigManager> {
         &self.config
     }
-
     pub fn store(&self) -> &Arc<DecoySessionStore> {
         &self.store
     }
-
     pub fn blocks(&self) -> &Arc<BlockCoordinator> {
         &self.blocks
     }
-
     pub fn canary_key(&self) -> &[u8; CANARY_KEY_BYTES] {
         &self.canary_key
     }
 
-    /// Synchronize mode/pause from disk (`policy.json`) so CLI changes take
-    /// effect immediately on live daemons.
+    /// Constant-time verification without length oracle (`INV-SHIELD-10`).
+    pub fn verify_internal_token(&self, bearer_token: Option<&str>) -> bool {
+        matches!((&self.internal_token, bearer_token), (Some(e), Some(g)) if ct_eq_hash(g.as_bytes(), e.as_bytes()))
+    }
+    pub fn render_prometheus_metrics(&self) -> String {
+        self.metrics.render_prometheus(
+            self.store.session_count(),
+            self.blocks.local().active_blocks(now_secs()).len(),
+            self.blocks.waf_healthy(),
+        )
+    }
+
     pub fn sync_from_disk(&self) {
         if let Ok(pol) = self.store.sync_policy_from_disk() {
             self.config.set_mode(pol.mode);
+            self.blocks.set_mode(pol.mode);
             self.blocks.set_paused_from_disk(pol.paused);
             if pol.paused {
-                let _ = self.blocks.local().clear_all_local();
+                if !self.blocks.local().active_blocks(now_secs()).is_empty() {
+                    let _ = self.blocks.local().clear_all_local();
+                }
             } else {
                 let _ = self.blocks.local().sync_from_disk(now_secs());
             }
         }
     }
+    pub async fn sync_from_disk_async(self: &Arc<Self>) {
+        if !self.store.policy_needs_sync() && !self.blocks.local().needs_sync() {
+            return;
+        }
+        let eng = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || eng.sync_from_disk()).await;
+    }
 
     pub fn set_mode(&self, mode: ShieldMode) -> Result<(), crate::store::StoreError> {
         self.store.set_mode(mode)?;
         let prev = self.config.set_mode(mode);
+        self.blocks.set_mode(mode);
         if prev != mode
-            && let Some(ref tr) = self.policy_trace
+            && let Some(tr) = &self.policy_trace
         {
             tr.record_action(
                 "SetMode",
-                json!({
-                    "mode": mode.as_str(),
-                    "lastOutcome": "none",
-                }),
+                json!({ "mode": mode.as_str(), "lastOutcome": "none" }),
             );
         }
         Ok(())
     }
 
+    fn apply_reloaded(&self, cfg_gen: u64) -> u64 {
+        let snap = self.config.snapshot();
+        self.store.apply_runtime_limits(
+            snap.config.mode,
+            snap.config.max_sessions,
+            snap.config.rpm_budget,
+        );
+        self.blocks.set_mode(snap.config.mode);
+        self.metrics
+            .config_reloads_ok
+            .fetch_add(1, Ordering::Relaxed);
+        cfg_gen
+    }
     pub fn reload_config_bytes(&self, bytes: &[u8]) -> Result<u64, ConfigError> {
-        match self.config.reload_from_bytes(bytes) {
-            Ok(cfg_gen) => {
-                self.metrics
-                    .config_reloads_ok
-                    .fetch_add(1, Ordering::Relaxed);
-                Ok(cfg_gen)
-            }
-            Err(e) => {
+        self.config
+            .reload_from_bytes(bytes)
+            .map(|g| self.apply_reloaded(g))
+            .inspect_err(|_| {
                 self.metrics
                     .config_reloads_rejected
                     .fetch_add(1, Ordering::Relaxed);
-                Err(e)
-            }
-        }
+            })
     }
-
-    /// Hot-reload `shield.json` from disk while preserving persisted `policy.json`
-    /// `mode` and `paused` state and re-applying environment overrides.
     pub fn reload_config_file(&self, path: &Path) -> Result<u64, ConfigError> {
-        let persisted_pol = self
+        let pol = self
             .store
             .sync_policy_from_disk()
             .unwrap_or_else(|_| self.store.policy_state());
-        let res = self.config.reload_from_file_with(path, |cfg| {
-            cfg.apply_env_overrides()?;
-            cfg.mode = persisted_pol.mode;
-            Ok(())
-        });
-        match res {
-            Ok(cfg_gen) => {
-                self.blocks.set_paused_from_disk(persisted_pol.paused);
-                self.metrics
-                    .config_reloads_ok
-                    .fetch_add(1, Ordering::Relaxed);
-                Ok(cfg_gen)
-            }
-            Err(e) => {
+        self.config
+            .reload_from_file_with(path, |c| {
+                c.apply_env_overrides()?;
+                c.mode = pol.mode;
+                Ok(())
+            })
+            .map(|g| {
+                self.blocks.set_paused_from_disk(pol.paused);
+                self.apply_reloaded(g)
+            })
+            .inspect_err(|_| {
                 self.metrics
                     .config_reloads_rejected
                     .fetch_add(1, Ordering::Relaxed);
-                Err(e)
-            }
-        }
+            })
     }
 
     pub async fn unblock_source(&self, source: &str) -> Result<bool, SinkError> {
-        let had_block = self.blocks.unblock_source(source).await?;
-        let had_session = self.store.clear_session(source);
+        let (had_block, had_session) = (
+            self.blocks.unblock_source(source).await?,
+            self.store.clear_session(source),
+        );
         if (had_block || had_session)
-            && let Some(ref tr) = self.policy_trace
+            && let Some(tr) = &self.policy_trace
         {
-            tr.record_action(
-                "UnblockSource",
-                json!({
-                    "sourceState": "clean",
-                    "decoyServed": false,
-                    "leadFollowed": false,
-                    "lastOutcome": "none",
-                }),
-            );
+            tr.record_action("UnblockSource", json!({ "sourceState": "clean", "decoyServed": false, "leadFollowed": false, "lastOutcome": "none" }));
         }
         Ok(had_block || had_session)
     }
 
-    /// Record a cross-protocol S3 canary key hit for a source. Only escalates
-    /// to a bounded block in Enforce mode if the source was already trapped
-    /// (`TrapRequiresDecoyLead`).
-    pub async fn record_s3_canary_hit(&self, source: &str) -> Result<bool, SinkError> {
-        let (cfg, _) = self.config.current();
-        if cfg.mode != ShieldMode::Enforce || self.blocks.is_paused() {
-            return Ok(false);
+    pub async fn record_s3_canary_hit_by_cred(&self, cred_src: &str) -> Result<bool, SinkError> {
+        match self.store.resolve_canary_tag(cred_src) {
+            Some(src) => self.record_s3_canary_hit(&src).await,
+            None => Ok(false),
         }
-        let Some(sess) = self.store.get_session(source) else {
-            return Ok(false);
-        };
-        if !sess.decoy_served {
+    }
+
+    pub async fn record_s3_canary_hit(&self, source: &str) -> Result<bool, SinkError> {
+        let snap = self.config.snapshot();
+        let cfg = &snap.config;
+        if cfg.mode != ShieldMode::Enforce
+            || self.blocks.is_paused()
+            || !self
+                .store
+                .get_session(source)
+                .is_some_and(|s| s.decoy_served)
+        {
             return Ok(false);
         }
         self.store.mark_blocked(source);
@@ -370,33 +342,26 @@ impl ShieldEngine {
         self.metrics
             .s3_canary_escalations
             .fetch_add(1, Ordering::Relaxed);
-        if let Some(ref tr) = self.policy_trace {
-            tr.record_action(
-                "FollowDecoyLead",
-                json!({
-                    "sourceState": "blocked",
-                    "leadFollowed": true,
-                    "lastOutcome": "blocked_403",
-                }),
-            );
+        if let Some(tr) = &self.policy_trace {
+            tr.record_action("FollowDecoyLead", json!({ "sourceState": "blocked", "leadFollowed": true, "lastOutcome": "blocked_403" }));
         }
-        let _ = self.store.append_event(&ShieldEvent {
-            ts: format_utc_rfc3339_now(),
-            request_id: next_request_id(),
-            source: source.to_string(),
-            method: "S3".to_string(),
-            path: "/s3-canary".to_string(),
-            route: "s3_canary_lead".to_string(),
-            action: "blocked_403".to_string(),
-            mode: cfg.mode,
-            status: 403,
-            detail: Some("cross-protocol s3 canary key reuse".to_string()),
-        });
+        let req_id = next_request_id();
+        self.log_event(
+            ReqCtx {
+                cfg,
+                method: "S3",
+                path: "/s3-canary",
+                source,
+                req_id: &req_id,
+            },
+            "s3_canary_lead",
+            "blocked_403",
+            403,
+            Some("cross-protocol s3 canary key reuse".into()),
+        );
         Ok(true)
     }
 
-    /// Process an inbound HTTP request through classification, observe/enforce
-    /// policy, per-source RPM budgets, two-step trap-to-block, and telemetry.
     pub async fn handle_request(
         &self,
         method: &Method,
@@ -412,6 +377,84 @@ impl ShieldEngine {
         reply
     }
 
+    fn log_event(
+        &self,
+        c: ReqCtx<'_>,
+        route: &str,
+        action: &str,
+        status: u16,
+        detail: Option<String>,
+    ) {
+        let _ = self.store.append_event(&ShieldEvent {
+            ts: format_utc_rfc3339_now(),
+            request_id: c.req_id.to_string(),
+            source: c.source.to_string(),
+            method: c.method.to_string(),
+            path: c.path.to_string(),
+            route: route.to_string(),
+            action: action.to_string(),
+            mode: c.cfg.mode,
+            status,
+            detail,
+        });
+    }
+    fn trace_probe_decoy(&self, state: SourceTrapState) {
+        if let Some(tr) = &self.policy_trace {
+            tr.record_action("ProbeDecoyPath", json!({ "sourceState": state.as_str(), "decoyServed": true, "lastOutcome": "decoy_200", "originSecretLeaked": false }));
+        }
+    }
+    fn observe_reply(&self, c: ReqCtx<'_>, trace_action: &str, route: &str) -> ShieldReply {
+        if let Some(tr) = &self.policy_trace {
+            tr.record_action(
+                trace_action,
+                json!({ "lastOutcome": "observe_404", "observeActed": false }),
+            );
+        }
+        self.log_event(c, route, "observe_404", 404, None);
+        ShieldReply::plain(
+            StatusCode::NOT_FOUND,
+            "observe-404",
+            "Not Found\n".into(),
+            c.req_id,
+        )
+    }
+    fn throttled_reply(&self, c: ReqCtx<'_>, route: &str, retry_after_secs: u64) -> ShieldReply {
+        self.log_event(
+            c,
+            route,
+            "throttled_429",
+            429,
+            Some(format!("retry_after={retry_after_secs}")),
+        );
+        let mut r = ShieldReply::plain(
+            StatusCode::TOO_MANY_REQUESTS,
+            "throttled-429",
+            "Too Many Requests\n".into(),
+            c.req_id,
+        );
+        r.retry_after_secs = Some(retry_after_secs);
+        r
+    }
+    async fn blocked_reply(&self, c: ReqCtx<'_>, reason: &str) -> ShieldReply {
+        let delay = self.blocks.local().tarpit_delay_ms();
+        if delay > 0 {
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+        }
+        self.log_event(
+            c,
+            reason,
+            "blocked_403",
+            403,
+            Some(format!("ttl_secs={}", c.cfg.block_ttl_secs)),
+        );
+        ShieldReply::plain(
+            StatusCode::FORBIDDEN,
+            "blocked-403",
+            format!("Forbidden (request_id={})\n", c.req_id),
+            c.req_id,
+        )
+    }
+
     async fn handle_request_inner(
         &self,
         method: &Method,
@@ -420,19 +463,21 @@ impl ShieldEngine {
         source: &str,
         body: &[u8],
     ) -> ShieldReply {
-        let (cfg, _) = self.config.current();
-        let req_id = next_request_id();
-        let decision = RouteClassifier::classify(&cfg, method, raw_path, headers);
-
-        match decision {
+        let (snap, req_id) = (self.config.snapshot(), next_request_id());
+        let cfg = &snap.config;
+        let ctx = |path| ReqCtx {
+            cfg,
+            method: method.as_str(),
+            path,
+            source,
+            req_id: &req_id,
+        };
+        match RouteClassifier::classify_compiled(&snap, method, raw_path, headers) {
             RouteDecision::PassReal(reason) => {
-                if let Some(ref tr) = self.policy_trace {
+                if let Some(tr) = &self.policy_trace {
                     tr.record_action(
                         "RequestRealRoute",
-                        json!({
-                            "lastOutcome": "pass_real",
-                            "realRouteDiverted": false,
-                        }),
+                        json!({ "lastOutcome": "pass_real", "realRouteDiverted": false }),
                     );
                 }
                 let detail = match reason {
@@ -453,404 +498,166 @@ impl ShieldEngine {
                     pass_real: true,
                 }
             }
-
-            RouteDecision::WatchSensor => {
-                let assets = SensorAssets::build(&cfg);
-                ShieldReply {
-                    status: StatusCode::OK,
-                    content_type: "application/javascript; charset=utf-8",
-                    body: assets.js_body,
-                    request_id: req_id,
-                    decision: "watch-sensor",
-                    retry_after_secs: None,
-                    noindex: true,
-                    pass_real: false,
-                }
-            }
-
+            RouteDecision::WatchSensor => ShieldReply::new(
+                StatusCode::OK,
+                "application/javascript; charset=utf-8",
+                "watch-sensor",
+                snap.sensor_assets.js_body.clone(),
+                &req_id,
+            ),
             RouteDecision::WatchBeacon => {
-                // Passive telemetry beacon: never blocks on bare navigator.webdriver alone.
-                let nonce = headers
+                let c = ctx(raw_path);
+                if let BudgetDecision::Throttled { retry_after_secs } =
+                    self.store.consume_budget(source, now_secs())
+                {
+                    return self.throttled_reply(c, "watch_beacon", retry_after_secs);
+                }
+                let ok = headers
                     .get("x-shield-nonce")
                     .and_then(|v| v.to_str().ok())
-                    .map(|s| s.to_string());
-                let nonce_ok = match nonce {
-                    Some(ref n) => self.store.check_and_record_nonce(n).unwrap_or(false),
-                    None => true,
-                };
-                let _ = self.store.append_event(&ShieldEvent {
-                    ts: format_utc_rfc3339_now(),
-                    request_id: req_id.clone(),
-                    source: source.to_string(),
-                    method: method.as_str().to_string(),
-                    path: raw_path.to_string(),
-                    route: "watch_beacon".to_string(),
-                    action: if nonce_ok {
-                        "beacon_recorded".to_string()
+                    .is_none_or(|n| self.store.check_and_record_beacon_nonce(n));
+                self.log_event(
+                    c,
+                    "watch_beacon",
+                    if ok {
+                        "beacon_recorded"
                     } else {
-                        "beacon_replay_ignored".to_string()
+                        "beacon_replay_ignored"
                     },
-                    mode: cfg.mode,
-                    status: 204,
-                    detail: Some(format!("bytes={}", body.len())),
-                });
-                ShieldReply {
-                    status: StatusCode::NO_CONTENT,
-                    content_type: "text/plain; charset=utf-8",
-                    body: String::new(),
-                    request_id: req_id,
-                    decision: "watch-beacon",
-                    retry_after_secs: None,
-                    noindex: true,
-                    pass_real: false,
-                }
+                    204,
+                    Some(format!("bytes={}", body.len())),
+                );
+                ShieldReply::plain(
+                    StatusCode::NO_CONTENT,
+                    "watch-beacon",
+                    String::new(),
+                    &req_id,
+                )
             }
-
             RouteDecision::HoneySourceMap => {
-                self.handle_lead_or_map(&cfg, method, raw_path, source, &req_id, true)
-                    .await
+                self.handle_lead_or_map(&snap, ctx(raw_path), true).await
             }
-
             RouteDecision::JourneyLead { subpath } => {
-                self.handle_lead_or_map(&cfg, method, &subpath, source, &req_id, false)
-                    .await
+                self.handle_lead_or_map(&snap, ctx(&subpath), false).await
             }
-
             RouteDecision::DecoyProbe { canonical_path } => {
-                self.handle_decoy_probe(&cfg, method, &canonical_path, source, &req_id)
-                    .await
+                self.handle_decoy_probe(ctx(&canonical_path)).await
             }
         }
     }
 
-    async fn handle_decoy_probe(
-        &self,
-        cfg: &ShieldConfig,
-        method: &Method,
-        canonical_path: &str,
-        source: &str,
-        req_id: &str,
-    ) -> ShieldReply {
-        // Observe mode (mandatory default): plain 404 + noindex, zero trapping/throttling/blocking!
-        if cfg.mode == ShieldMode::Observe || self.blocks.is_paused() {
-            if let Some(ref tr) = self.policy_trace {
+    async fn handle_decoy_probe(&self, c: ReqCtx<'_>) -> ShieldReply {
+        if c.cfg.mode == ShieldMode::Observe || self.blocks.is_paused() {
+            return self.observe_reply(c, "ProbeDecoyPath", "decoy_probe");
+        }
+        if self.blocks.check_source_fail_open(c.source) {
+            if let Some(tr) = &self.policy_trace {
                 tr.record_action(
                     "ProbeDecoyPath",
-                    json!({
-                        "lastOutcome": "observe_404",
-                        "observeActed": false,
-                    }),
+                    json!({ "sourceState": "blocked", "lastOutcome": "blocked_403" }),
                 );
             }
-            let _ = self.store.append_event(&ShieldEvent {
-                ts: format_utc_rfc3339_now(),
-                request_id: req_id.to_string(),
-                source: source.to_string(),
-                method: method.as_str().to_string(),
-                path: canonical_path.to_string(),
-                route: "decoy_probe".to_string(),
-                action: "observe_404".to_string(),
-                mode: cfg.mode,
-                status: 404,
-                detail: None,
-            });
-            return ShieldReply {
-                status: StatusCode::NOT_FOUND,
-                content_type: "text/plain; charset=utf-8",
-                body: "Not Found\n".to_string(),
-                request_id: req_id.to_string(),
-                decision: "observe-404",
-                retry_after_secs: None,
-                noindex: true,
-                pass_real: false,
-            };
+            return self.blocked_reply(c, "active_block").await;
         }
-
-        // Enforce mode: check active bounded block first
-        if self.blocks.check_source_fail_open(source) {
-            if let Some(ref tr) = self.policy_trace {
-                tr.record_action(
-                    "ProbeDecoyPath",
-                    json!({
-                        "sourceState": "blocked",
-                        "lastOutcome": "blocked_403",
-                    }),
-                );
-            }
-            return self
-                .blocked_reply(cfg, method, canonical_path, source, req_id, "active_block")
-                .await;
-        }
-
-        // Enforce per-source RPM budget
         if let BudgetDecision::Throttled { retry_after_secs } =
-            self.store.consume_budget(source, now_secs())
+            self.store.consume_budget(c.source, now_secs())
         {
-            let _ = self.store.append_event(&ShieldEvent {
-                ts: format_utc_rfc3339_now(),
-                request_id: req_id.to_string(),
-                source: source.to_string(),
-                method: method.as_str().to_string(),
-                path: canonical_path.to_string(),
-                route: "decoy_probe".to_string(),
-                action: "throttled_429".to_string(),
-                mode: cfg.mode,
-                status: 429,
-                detail: Some(format!("retry_after={retry_after_secs}")),
-            });
-            return ShieldReply {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                content_type: "text/plain; charset=utf-8",
-                body: "Too Many Requests\n".to_string(),
-                request_id: req_id.to_string(),
-                decision: "throttled-429",
-                retry_after_secs: Some(retry_after_secs),
-                noindex: true,
-                pass_real: false,
-            };
+            return self.throttled_reply(c, "decoy_probe", retry_after_secs);
         }
-
-        // Step 1 of two-step TrapRequiresDecoyLead: NEVER block on first probe;
-        // serve deterministic 200 OK synthetic decoy and transition source -> Trapped.
-        let sess = self.store.admit_trapped_session(source);
-        let decoy = DecoyMaze::render_probe(cfg, &self.canary_key, source, canonical_path);
-
-        if let Some(ref tr) = self.policy_trace {
-            tr.record_action(
-                "ProbeDecoyPath",
-                json!({
-                    "sourceState": sess.state.as_str(),
-                    "decoyServed": true,
-                    "lastOutcome": "decoy_200",
-                    "originSecretLeaked": false,
-                }),
-            );
+        let sess = self.store.admit_trapped_session_kind(c.source, true);
+        let decoy = DecoyMaze::render_probe(c.cfg, &self.canary_key, c.source, c.path);
+        if let Some(tag) = &decoy.minted_s3_tag {
+            self.store.record_canary_tag(tag, c.source);
         }
-
-        let _ = self.store.append_event(&ShieldEvent {
-            ts: format_utc_rfc3339_now(),
-            request_id: req_id.to_string(),
-            source: source.to_string(),
-            method: method.as_str().to_string(),
-            path: canonical_path.to_string(),
-            route: "decoy_probe".to_string(),
-            action: "decoy_200".to_string(),
-            mode: cfg.mode,
-            status: 200,
-            detail: Some(format!(
+        self.trace_probe_decoy(sess.state);
+        self.log_event(
+            c,
+            "decoy_probe",
+            "decoy_200",
+            200,
+            Some(format!(
                 "lead={} s3_canary={}",
                 decoy.journey_lead,
                 decoy.minted_s3_key.is_some()
             )),
-        });
-
-        ShieldReply {
-            status: StatusCode::OK,
-            content_type: decoy.content_type,
-            body: decoy.body,
-            request_id: req_id.to_string(),
-            decision: "decoy-200",
-            retry_after_secs: None,
-            noindex: true,
-            pass_real: false,
-        }
+        );
+        ShieldReply::new(
+            StatusCode::OK,
+            decoy.content_type,
+            "decoy-200",
+            decoy.body,
+            c.req_id,
+        )
     }
 
     async fn handle_lead_or_map(
         &self,
-        cfg: &ShieldConfig,
-        method: &Method,
-        path_or_subpath: &str,
-        source: &str,
-        req_id: &str,
-        is_honey_map: bool,
+        snap: &CompiledShieldConfig,
+        c: ReqCtx<'_>,
+        is_map: bool,
     ) -> ShieldReply {
-        let route_label = if is_honey_map {
+        let route = if is_map {
             "honey_source_map"
         } else {
             "journey_lead"
         };
-
-        // Observe mode: plain 404 + noindex, zero trapping/blocking
-        if cfg.mode == ShieldMode::Observe || self.blocks.is_paused() {
-            if let Some(ref tr) = self.policy_trace {
-                tr.record_action(
-                    "FollowDecoyLead",
-                    json!({
-                        "lastOutcome": "observe_404",
-                        "observeActed": false,
-                    }),
-                );
-            }
-            let _ = self.store.append_event(&ShieldEvent {
-                ts: format_utc_rfc3339_now(),
-                request_id: req_id.to_string(),
-                source: source.to_string(),
-                method: method.as_str().to_string(),
-                path: path_or_subpath.to_string(),
-                route: route_label.to_string(),
-                action: "observe_404".to_string(),
-                mode: cfg.mode,
-                status: 404,
-                detail: None,
-            });
-            return ShieldReply {
-                status: StatusCode::NOT_FOUND,
-                content_type: "text/plain; charset=utf-8",
-                body: "Not Found\n".to_string(),
-                request_id: req_id.to_string(),
-                decision: "observe-404",
-                retry_after_secs: None,
-                noindex: true,
-                pass_real: false,
-            };
+        if c.cfg.mode == ShieldMode::Observe || self.blocks.is_paused() {
+            return self.observe_reply(c, "FollowDecoyLead", route);
         }
-
-        // Enforce per-source RPM budget
+        if self.blocks.check_source_fail_open(c.source) {
+            return self.blocked_reply(c, "active_block").await;
+        }
+        self.store.reset_expired_block(c.source);
         if let BudgetDecision::Throttled { retry_after_secs } =
-            self.store.consume_budget(source, now_secs())
+            self.store.consume_budget(c.source, now_secs())
         {
-            return ShieldReply {
-                status: StatusCode::TOO_MANY_REQUESTS,
-                content_type: "text/plain; charset=utf-8",
-                body: "Too Many Requests\n".to_string(),
-                request_id: req_id.to_string(),
-                decision: "throttled-429",
-                retry_after_secs: Some(retry_after_secs),
-                noindex: true,
-                pass_real: false,
-            };
+            return self.throttled_reply(c, route, retry_after_secs);
         }
-
-        // Two-step TrapRequiresDecoyLead:
-        // - If the source is ALREADY trapped (`decoy_served == true`), following
-        //   either the honey source map OR a journeyPrefix lead escalates to a
-        //   bounded short-TTL block (<= 300s).
-        // - If the source is NOT yet trapped (e.g. first fetch of watch.js.map
-        //   or direct hit on journeyPrefix), serve the synthetic map/journey and
-        //   transition source -> Trapped (NEVER block on first touch!).
-        let already_trapped = self
-            .store
-            .get_session(source)
-            .is_some_and(|s| s.decoy_served && s.state != SourceTrapState::Clean);
-
-        if already_trapped {
-            self.store.mark_blocked(source);
-            let _ = self.blocks.block_source(source, cfg.block_ttl_secs).await;
-            if let Some(ref tr) = self.policy_trace {
-                tr.record_action(
-                    "FollowDecoyLead",
-                    json!({
-                        "sourceState": "blocked",
-                        "leadFollowed": true,
-                        "lastOutcome": "blocked_403",
-                    }),
-                );
-            }
-            return self
-                .blocked_reply(cfg, method, path_or_subpath, source, req_id, route_label)
+        // TrapRequiresDecoyLead: watch.js.map alone never escalates without a prior decoy probe.
+        if self.store.get_session(c.source).is_some_and(|s| {
+            s.decoy_served && s.state != SourceTrapState::Clean && (!is_map || s.probed_decoy)
+        }) {
+            self.store.mark_blocked(c.source);
+            let _ = self
+                .blocks
+                .block_source(c.source, c.cfg.block_ttl_secs)
                 .await;
+            if let Some(tr) = &self.policy_trace {
+                tr.record_action("FollowDecoyLead", json!({ "sourceState": "blocked", "leadFollowed": true, "lastOutcome": "blocked_403" }));
+            }
+            return self.blocked_reply(c, route).await;
         }
-
-        // First touch on honey .js.map or journey path: trap first, serve synthetic decoy lead
-        let sess = self.store.admit_trapped_session(source);
-        let (content_type, body) = if is_honey_map {
-            let assets = SensorAssets::build(cfg);
-            ("application/json; charset=utf-8", assets.map_body)
+        let sess = self.store.admit_trapped_session_kind(c.source, false);
+        let (ct, body) = if is_map {
+            (
+                "application/json; charset=utf-8",
+                snap.sensor_assets.map_body.clone(),
+            )
         } else {
-            let decoy = DecoyMaze::render_journey(cfg, source, path_or_subpath);
-            (decoy.content_type, decoy.body)
+            let d = DecoyMaze::render_journey(c.cfg, c.source, c.path);
+            (d.content_type, d.body)
         };
-
-        if let Some(ref tr) = self.policy_trace {
-            tr.record_action(
-                "ProbeDecoyPath",
-                json!({
-                    "sourceState": sess.state.as_str(),
-                    "decoyServed": true,
-                    "lastOutcome": "decoy_200",
-                    "originSecretLeaked": false,
-                }),
-            );
-        }
-
-        let _ = self.store.append_event(&ShieldEvent {
-            ts: format_utc_rfc3339_now(),
-            request_id: req_id.to_string(),
-            source: source.to_string(),
-            method: method.as_str().to_string(),
-            path: path_or_subpath.to_string(),
-            route: route_label.to_string(),
-            action: "decoy_200".to_string(),
-            mode: cfg.mode,
-            status: 200,
-            detail: Some("initial trap lead served".to_string()),
-        });
-
-        ShieldReply {
-            status: StatusCode::OK,
-            content_type,
-            body,
-            request_id: req_id.to_string(),
-            decision: "decoy-200",
-            retry_after_secs: None,
-            noindex: true,
-            pass_real: false,
-        }
-    }
-
-    async fn blocked_reply(
-        &self,
-        cfg: &ShieldConfig,
-        method: &Method,
-        path: &str,
-        source: &str,
-        req_id: &str,
-        reason: &str,
-    ) -> ShieldReply {
-        let delay = self.blocks.local().tarpit_delay_ms();
-        if delay > 0 {
-            tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
-        }
-        let _ = self.store.append_event(&ShieldEvent {
-            ts: format_utc_rfc3339_now(),
-            request_id: req_id.to_string(),
-            source: source.to_string(),
-            method: method.as_str().to_string(),
-            path: path.to_string(),
-            route: reason.to_string(),
-            action: "blocked_403".to_string(),
-            mode: cfg.mode,
-            status: 403,
-            detail: Some(format!("ttl_secs={}", cfg.block_ttl_secs)),
-        });
-        ShieldReply {
-            status: StatusCode::FORBIDDEN,
-            content_type: "text/plain; charset=utf-8",
-            body: format!("Forbidden (request_id={req_id})\n"),
-            request_id: req_id.to_string(),
-            decision: "blocked-403",
-            retry_after_secs: None,
-            noindex: true,
-            pass_real: false,
-        }
+        self.trace_probe_decoy(sess.state);
+        self.log_event(
+            c,
+            route,
+            "decoy_200",
+            200,
+            Some("initial trap lead served".into()),
+        );
+        ShieldReply::new(StatusCode::OK, ct, "decoy-200", body, c.req_id)
     }
 }
 
 pub fn next_request_id() -> String {
-    let mut b = [0u8; 8];
-    rand::fill(&mut b);
-    format!("shd-{}", hex::encode(b))
+    let seq = REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "shd-{:08x}{:08x}",
+        *REQ_SEED ^ ((seq >> 32) as u32),
+        seq as u32
+    )
 }
 
-fn file_stamp(path: &Path) -> Option<(SystemTime, u64)> {
-    let meta = std::fs::metadata(path).ok()?;
-    let mtime = meta.modified().ok()?;
-    Some((mtime, meta.len()))
-}
-
-/// Spawn a background mtime/size watcher that hot-reloads `shield.json` on change,
-/// preserving persisted `policy.json` mode/paused state and `LastKnownGoodConfig`.
 pub fn spawn_config_watcher(
     engine: Arc<ShieldEngine>,
     config_path: PathBuf,
@@ -862,31 +669,24 @@ pub fn spawn_config_watcher(
         interval.tick().await;
         loop {
             interval.tick().await;
-            let current = file_stamp(&config_path);
-            if let Some(stamp) = current
-                && Some(stamp) != last_stamp
-            {
-                last_stamp = Some(stamp);
+            let cur = file_stamp(&config_path);
+            if cur.is_some() && cur != last_stamp {
+                last_stamp = cur;
                 match engine.reload_config_file(&config_path) {
-                    Ok(cfg_gen) => {
-                        eprintln!(
-                            "artexpot-shield hot-reloaded {} (config_gen={cfg_gen})",
-                            config_path.display()
-                        );
-                    }
-                    Err(err) => {
-                        eprintln!(
-                            "artexpot-shield rejected config reload {}: {err}",
-                            config_path.display()
-                        );
-                    }
+                    Ok(g) => eprintln!(
+                        "artexpot-shield hot-reloaded {} (config_gen={g})",
+                        config_path.display()
+                    ),
+                    Err(e) => eprintln!(
+                        "artexpot-shield rejected config reload {}: {e}",
+                        config_path.display()
+                    ),
                 }
             }
         }
     })
 }
 
-/// Spawn a Unix `SIGHUP` handler that immediately triggers `engine.reload_config_file`.
 #[cfg(unix)]
 pub fn spawn_sighup_reloader(
     engine: Arc<ShieldEngine>,
@@ -897,18 +697,14 @@ pub fn spawn_sighup_reloader(
     Some(tokio::spawn(async move {
         while sig.recv().await.is_some() {
             match engine.reload_config_file(&config_path) {
-                Ok(cfg_gen) => {
-                    eprintln!(
-                        "artexpot-shield SIGHUP reloaded {} (config_gen={cfg_gen})",
-                        config_path.display()
-                    );
-                }
-                Err(err) => {
-                    eprintln!(
-                        "artexpot-shield SIGHUP rejected {}: {err}",
-                        config_path.display()
-                    );
-                }
+                Ok(g) => eprintln!(
+                    "artexpot-shield SIGHUP reloaded {} (config_gen={g})",
+                    config_path.display()
+                ),
+                Err(e) => eprintln!(
+                    "artexpot-shield SIGHUP rejected {}: {e}",
+                    config_path.display()
+                ),
             }
         }
     }))
@@ -921,55 +717,191 @@ mod tests {
     use crate::sink::LocalBlockSink;
     use tempfile::tempdir;
 
+    fn make_engine(dir: &Path, cfg: ShieldConfig) -> Arc<ShieldEngine> {
+        let cm = Arc::new(ConfigManager::new(cfg.clone()).unwrap());
+        let store =
+            Arc::new(DecoySessionStore::load(dir, cfg.max_sessions, cfg.rpm_budget).unwrap());
+        let local = Arc::new(LocalBlockSink::load(dir, 0).unwrap());
+        let coord = Arc::new(BlockCoordinator::new(dir, local, None, 30));
+        Arc::new(ShieldEngine::new(cm, store, coord, generate_canary_key()))
+    }
+
     #[tokio::test]
     async fn observe_never_acts_and_enforce_requires_two_step_decoy_lead() {
         let dir = tempdir().unwrap();
-        let cfg = ShieldConfig::default();
-        let cm = Arc::new(ConfigManager::new(cfg.clone()).unwrap());
-        let store =
-            Arc::new(DecoySessionStore::load(dir.path(), cfg.max_sessions, cfg.rpm_budget).unwrap());
-        let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
-        let coord = Arc::new(BlockCoordinator::new(dir.path(), local, None, 30));
-        let engine = ShieldEngine::new(cm, store, coord, generate_canary_key());
+        let engine = make_engine(dir.path(), ShieldConfig::default());
         let hdrs = HeaderMap::new();
-
-        // 1. Observe mode: /.env returns plain 404 + noindex, zero trapping
         let r1 = engine
             .handle_request(&Method::GET, "/.env", &hdrs, "203.0.113.9", b"")
             .await;
         assert_eq!(r1.status, StatusCode::NOT_FOUND);
-        assert!(r1.noindex);
-        assert!(engine.store().get_session("203.0.113.9").is_none());
+        assert!(r1.noindex && engine.store().get_session("203.0.113.9").is_none());
 
-        // 2. Switch to Enforce: first probe serves 200 synthetic decoy (NOT blocked!)
         engine.set_mode(ShieldMode::Enforce).unwrap();
         let r2 = engine
             .handle_request(&Method::GET, "/.env", &hdrs, "203.0.113.9", b"")
             .await;
         assert_eq!(r2.status, StatusCode::OK);
-        assert!(r2.request_id.starts_with("shd-"));
-        assert!(r2.body.contains("AWS_ACCESS_KEY_ID="));
-        assert!(r2.body.contains("/__shield/j/"));
+        assert!(
+            r2.request_id.starts_with("shd-")
+                && r2.body.contains("AWS_ACCESS_KEY_ID=")
+                && r2.body.contains("/__shield/j/")
+        );
         assert!(!engine.blocks().check_source_fail_open("203.0.113.9"));
 
-        // 3. Follow the embedded journeyPrefix lead -> transitions to bounded 403 block
-        let lead_line = r2
+        let lead = r2
             .body
             .lines()
             .find(|l| l.starts_with("INTERNAL_SNAPSHOT_URL="))
-            .unwrap();
-        let lead_path = lead_line.trim_start_matches("INTERNAL_SNAPSHOT_URL=");
+            .unwrap()
+            .trim_start_matches("INTERNAL_SNAPSHOT_URL=");
         let r3 = engine
-            .handle_request(&Method::GET, lead_path, &hdrs, "203.0.113.9", b"")
+            .handle_request(&Method::GET, lead, &hdrs, "203.0.113.9", b"")
             .await;
         assert_eq!(r3.status, StatusCode::FORBIDDEN);
-        assert!(r3.noindex);
-        assert!(r3.request_id.starts_with("shd-"));
-        assert!(engine.blocks().check_source_fail_open("203.0.113.9"));
+        assert!(r3.noindex && engine.blocks().check_source_fail_open("203.0.113.9"));
+        assert!(
+            engine.unblock_source("203.0.113.9").await.unwrap()
+                && !engine.blocks().check_source_fail_open("203.0.113.9")
+        );
+    }
 
-        // 4. Operator unblock clears block and session
-        assert!(engine.unblock_source("203.0.113.9").await.unwrap());
-        assert!(!engine.blocks().check_source_fail_open("203.0.113.9"));
+    #[tokio::test]
+    async fn watch_map_alone_never_blocks_and_expired_block_returns_to_trapped() {
+        let dir = tempdir().unwrap();
+        let engine = make_engine(dir.path(), ShieldConfig::default());
+        engine.set_mode(ShieldMode::Enforce).unwrap();
+        let hdrs = HeaderMap::new();
+        for _ in 0..3 {
+            assert_eq!(
+                engine
+                    .handle_request(
+                        &Method::GET,
+                        "/__shield/watch.js.map",
+                        &hdrs,
+                        "198.51.100.20",
+                        b""
+                    )
+                    .await
+                    .status,
+                StatusCode::OK
+            );
+        }
+        assert!(!engine.blocks().check_source_fail_open("198.51.100.20"));
+        assert_eq!(
+            engine
+                .handle_request(
+                    &Method::GET,
+                    "/__shield/j/internal/config-manifest.json",
+                    &hdrs,
+                    "198.51.100.20",
+                    b""
+                )
+                .await
+                .status,
+            StatusCode::FORBIDDEN
+        );
+        engine
+            .blocks()
+            .local()
+            .unblock_local(&["198.51.100.20".into()])
+            .unwrap();
+        assert_eq!(
+            engine
+                .handle_request(&Method::GET, "/.env", &hdrs, "198.51.100.20", b"")
+                .await
+                .status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            engine.store().get_session("198.51.100.20").unwrap().state,
+            SourceTrapState::Trapped
+        );
+    }
+
+    #[tokio::test]
+    async fn watch_beacon_consumes_rpm_budget_and_hot_reload_propagates_limits() {
+        let dir = tempdir().unwrap();
+        let engine = make_engine(
+            dir.path(),
+            ShieldConfig {
+                rpm_budget: 30,
+                max_sessions: 4,
+                ..Default::default()
+            },
+        );
+        engine.set_mode(ShieldMode::Enforce).unwrap();
+        let hdrs = HeaderMap::new();
+        for _ in 0..30 {
+            assert_eq!(
+                engine
+                    .handle_request(
+                        &Method::POST,
+                        "/__shield/beacon",
+                        &hdrs,
+                        "203.0.113.33",
+                        b"{}"
+                    )
+                    .await
+                    .status,
+                StatusCode::NO_CONTENT
+            );
+        }
+        assert_eq!(
+            engine
+                .handle_request(
+                    &Method::POST,
+                    "/__shield/beacon",
+                    &hdrs,
+                    "203.0.113.33",
+                    b"{}"
+                )
+                .await
+                .status,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let updated = ShieldConfig {
+            mode: ShieldMode::Enforce,
+            rpm_budget: 35,
+            max_sessions: 2,
+            ..Default::default()
+        };
+        engine
+            .reload_config_bytes(&serde_json::to_vec(&updated).unwrap())
+            .unwrap();
+        assert_eq!(
+            engine
+                .handle_request(
+                    &Method::POST,
+                    "/__shield/beacon",
+                    &hdrs,
+                    "203.0.113.33",
+                    b"{}"
+                )
+                .await
+                .status,
+            StatusCode::NO_CONTENT
+        );
+    }
+
+    #[test]
+    fn verify_internal_token_handles_mismatched_lengths_and_none_inv_shield_10() {
+        let dir = tempdir().unwrap();
+        let cm = Arc::new(ConfigManager::new(ShieldConfig::default()).unwrap());
+        let store = Arc::new(DecoySessionStore::load(dir.path(), 8, 60).unwrap());
+        let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
+        let coord = Arc::new(BlockCoordinator::new(dir.path(), local, None, 30));
+        let eng = ShieldEngine::new(cm, store, coord, generate_canary_key())
+            .with_internal_token(Some("secret-token-value".into()));
+        assert!(eng.verify_internal_token(Some("secret-token-value")));
+        for bad in [
+            Some(""),
+            Some("secret"),
+            Some("secret-token-value-extra"),
+            None,
+        ] {
+            assert!(!eng.verify_internal_token(bad));
+        }
     }
 
     #[tokio::test]
@@ -978,19 +910,13 @@ mod tests {
         let cfg_path = dir.path().join("shield.json");
         let initial = ShieldConfig::default();
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&initial).unwrap()).unwrap();
-
-        let cm = Arc::new(ConfigManager::new(initial.clone()).unwrap());
-        let store = Arc::new(
-            DecoySessionStore::load(dir.path(), initial.max_sessions, initial.rpm_budget).unwrap(),
-        );
-        let local = Arc::new(LocalBlockSink::load(dir.path(), 0).unwrap());
-        let coord = Arc::new(BlockCoordinator::new(dir.path(), local, None, 30));
-        let engine = Arc::new(ShieldEngine::new(cm, store, coord, generate_canary_key()));
-
-        // Persist Observe + paused (mode off) in policy.json
+        let engine = make_engine(dir.path(), initial);
         engine.store().set_mode_off().unwrap();
         engine.sync_from_disk();
-        assert_eq!(engine.config_manager().current().0.mode, ShieldMode::Observe);
+        assert_eq!(
+            engine.config_manager().current().0.mode,
+            ShieldMode::Observe
+        );
         assert!(engine.blocks().is_paused());
 
         let watcher = spawn_config_watcher(
@@ -998,42 +924,43 @@ mod tests {
             cfg_path.clone(),
             Duration::from_millis(50),
         );
-
-        // 1. Write valid shield.json attempting to add a new probe path AND mode="enforce".
-        // Hot-reload MUST pick up the new probe_path while preserving policy.json Observe + paused!
         let mut updated = ShieldConfig {
             mode: ShieldMode::Enforce,
             ..Default::default()
         };
-        updated.probe_paths.push("/admin-canary-v2".to_string());
+        updated.probe_paths.push("/admin-canary-v2".into());
         std::fs::write(&cfg_path, serde_json::to_vec_pretty(&updated).unwrap()).unwrap();
-
         tokio::time::sleep(Duration::from_millis(180)).await;
         let (cur_cfg, cur_gen) = engine.config_manager().current();
-        assert!(cur_gen >= 2, "expected config_gen >= 2, got {cur_gen}");
-        assert!(cur_cfg.probe_paths.contains(&"/admin-canary-v2".to_string()));
-        assert_eq!(
-            cur_cfg.mode,
-            ShieldMode::Observe,
-            "hot-reload must preserve persisted policy.json mode"
-        );
         assert!(
-            engine.blocks().is_paused(),
-            "hot-reload must preserve persisted policy.json paused state"
+            cur_gen >= 2
+                && cur_cfg
+                    .probe_paths
+                    .contains(&"/admin-canary-v2".to_string())
+                && cur_cfg.mode == ShieldMode::Observe
+                && engine.blocks().is_paused()
         );
-        assert_eq!(engine.metrics().config_reloads_ok.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            engine.metrics().config_reloads_ok.load(Ordering::Relaxed),
+            1
+        );
 
-        // 2. Write malformed shield.json -> LastKnownGoodConfig preserved & rejected counter incremented!
         std::fs::write(&cfg_path, b"{ invalid json !!!").unwrap();
         tokio::time::sleep(Duration::from_millis(180)).await;
         let (after_bad, after_bad_gen) = engine.config_manager().current();
         assert_eq!(after_bad_gen, cur_gen);
-        assert!(after_bad.probe_paths.contains(&"/admin-canary-v2".to_string()));
+        assert!(
+            after_bad
+                .probe_paths
+                .contains(&"/admin-canary-v2".to_string())
+        );
         assert_eq!(
-            engine.metrics().config_reloads_rejected.load(Ordering::Relaxed),
+            engine
+                .metrics()
+                .config_reloads_rejected
+                .load(Ordering::Relaxed),
             1
         );
-
         watcher.abort();
     }
 }

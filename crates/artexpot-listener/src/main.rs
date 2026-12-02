@@ -1,14 +1,11 @@
 use artexpot_listener::{
-    DEFAULT_PROBE_HOLD_SECS, HELLO_WINDOW_SECS, ListenerConfig, ReplayCache, build_tls_acceptor,
-    generate_self_signed_tls, parse_allowlist, serve, write_secret_file,
+    DEFAULT_MAX_CONNS, DEFAULT_PROBE_HOLD_SECS, HELLO_WINDOW_SECS, ListenerConfig, ReplayCache,
+    build_tls_acceptor, generate_self_signed_tls, load_or_create_link_key, parse_allowlist, serve,
 };
 use clap::Parser;
-use std::fs;
-use std::net::SocketAddr;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::Duration;
+use std::{
+    fs, net::SocketAddr, os::unix::fs::PermissionsExt, path::PathBuf, sync::Arc, time::Duration,
+};
 use tokio::net::TcpListener;
 
 #[derive(Parser, Debug)]
@@ -27,6 +24,8 @@ struct Args {
     probe_hold_secs: u64,
     #[arg(long, default_value_t = 30)]
     passive_linger_secs: u64,
+    #[arg(long, default_value_t = DEFAULT_MAX_CONNS)]
+    max_conns: usize,
 }
 
 #[tokio::main]
@@ -37,48 +36,49 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fs::create_dir_all(&args.log_dir)?;
 
     let tls_dir = args.conf_dir.join("tls");
-    let cert_path = tls_dir.join("fullchain.pem");
-    let key_path = tls_dir.join("privkey.pem");
+    let (cert_path, key_path) = (tls_dir.join("fullchain.pem"), tls_dir.join("privkey.pem"));
     if !cert_path.exists() || !key_path.exists() {
         let (_, _, pin) = generate_self_signed_tls(&tls_dir)?;
         println!("generated self-signed P-256 cert, pin={pin}");
     }
 
-    let token_path = args.conf_dir.join("link.token");
-    let link_key = if token_path.exists() {
-        hex::decode(fs::read_to_string(&token_path)?.trim())?
-    } else {
-        let mut key = [0u8; 32];
-        rand::fill(&mut key);
-        write_secret_file(&token_path, format!("{}\n", hex::encode(key)).as_bytes())?;
-        key.to_vec()
-    };
-
+    let link_key = load_or_create_link_key(&args.conf_dir.join("link.token"))?;
     let auto_path = args.conf_dir.join("auto.list");
-    let allowlist = if auto_path.exists() {
-        parse_allowlist(&fs::read_to_string(&auto_path)?)
+    let allowlist = parse_allowlist(&if auto_path.exists() {
+        fs::read_to_string(&auto_path)?
     } else {
-        parse_allowlist("127.0.0.0/8\n::1/128\n")
-    };
-
-    let replay_cache = Arc::new(ReplayCache::load(
-        args.log_dir.join("seen_hellos.log"),
-        HELLO_WINDOW_SECS,
-    )?);
-    let acceptor = build_tls_acceptor(&cert_path, &key_path)?;
+        "127.0.0.0/8\n::1/128\n".into()
+    });
     let cfg = Arc::new(ListenerConfig {
         link_key,
-        log_dir: args.log_dir,
+        log_dir: args.log_dir.clone(),
         allowlist,
         probe_hold: Duration::from_secs(args.probe_hold_secs),
         passive_linger: Duration::from_secs(args.passive_linger_secs),
-        replay_cache,
+        max_conns: args.max_conns,
+        replay_cache: Arc::new(ReplayCache::load(
+            args.log_dir.join("seen_hellos.log"),
+            HELLO_WINDOW_SECS,
+        )?),
     });
     let listener = TcpListener::bind(args.listen).await?;
     println!(
         "artexpot-listener (passive) listening on {}",
         listener.local_addr()?
     );
-    serve(listener, acceptor, cfg).await?;
+    serve(listener, build_tls_acceptor(&cert_path, &key_path)?, cfg).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_max_conns_default_and_override() {
+        let def = Args::try_parse_from(["artexpot-listener"]).unwrap();
+        assert_eq!(def.max_conns, 512);
+        let custom = Args::try_parse_from(["artexpot-listener", "--max-conns", "17"]).unwrap();
+        assert_eq!(custom.max_conns, 17);
+    }
 }
